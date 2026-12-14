@@ -9,33 +9,36 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import com.magic76.ai3dtube.depth.DepthEngine
-import com.magic76.ai3dtube.depth.TfliteDepthEngine
+import com.magic76.ai3dtube.depth.VideoDepthPipeline
 import com.magic76.ai3dtube.source.VideoSourceRegistry
+import com.magic76.ai3dtube.source.YouTubeSearchService
 import com.magic76.ai3dtube.ui.ControlState
 import com.magic76.ai3dtube.ui.RemoteControlServer
+import com.magic76.ai3dtube.ui.RemotePlaybackState
+import com.magic76.ai3dtube.ui.RemoteSearchResult
 import com.magic76.ai3dtube.xr.NativeXrBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 
 class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sourceRegistry = VideoSourceRegistry()
+    private val youtubeSearch = YouTubeSearchService()
 
     private var player: ExoPlayer? = null
     private var videoSurfaceTexture: SurfaceTexture? = null
     private var videoSurface: Surface? = null
-    private var depthEngine: DepthEngine? = null
+    private var depthPipeline: VideoDepthPipeline? = null
     private var remoteServer: RemoteControlServer? = null
-    private var depthLoopJob: Job? = null
 
     @Volatile
     private var state = ControlState()
@@ -47,13 +50,12 @@ class MainActivity : AppCompatActivity() {
             state = state.copy(currentUrl = url)
         }
 
-        depthEngine = TfliteDepthEngine(this)
         val xrStarted = NativeXrBridge.nativeStart(this)
-        Log.i(TAG, "OpenXR started=$xrStarted, depthModelLoaded=${depthEngine?.isModelLoaded()}")
+        Log.i(TAG, "OpenXR started=$xrStarted")
 
+        startDepthPipeline()
         setupExoPlayer()
         setupRemoteServer()
-        startFallbackDepthLoop()
         playUrl(state.currentUrl)
     }
 
@@ -70,6 +72,17 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
+    private fun startDepthPipeline() {
+        NativeXrBridge.setFrameCallback(null)
+        depthPipeline?.close()
+        val pipeline = VideoDepthPipeline(applicationContext, NativeXrBridge::nativeUploadDepthMap)
+        depthPipeline = pipeline
+        // Workstream C delivers top-down RGBA8888 (stride 1024), so bottomUp=false.
+        NativeXrBridge.setFrameCallback { rgba, _ ->
+            pipeline.offerRgba(rgba, rowStride = NativeXrBridge.FRAME_STRIDE, bottomUp = false)
+        }
+    }
+
     private fun setupExoPlayer() {
         val exo = ExoPlayer.Builder(this).build().apply {
             repeatMode = Player.REPEAT_MODE_ONE
@@ -78,70 +91,107 @@ class MainActivity : AppCompatActivity() {
         player = exo
 
         scope.launch {
-            // Wait briefly for native OpenXR EGL thread to create external OES texture
-            var texId = 0
-            repeat(40) {
-                texId = NativeXrBridge.nativeGetVideoTextureId()
-                if (texId > 0) return@repeat
+            var st: SurfaceTexture? = null
+            repeat(60) {
+                st = NativeXrBridge.nativeRegisterVideoSurfaceTexture()
+                if (st != null) return@repeat
                 delay(50)
             }
-            if (texId > 0) {
-                val st = SurfaceTexture(texId).apply {
-                    setDefaultBufferSize(1920, 1080)
-                    setOnFrameAvailableListener {
-                        NativeXrBridge.nativeNotifyVideoFrameAvailable()
-                    }
+            val registered = st
+            if (registered != null) {
+                registered.setDefaultBufferSize(1920, 1080)
+                registered.setOnFrameAvailableListener {
+                    NativeXrBridge.nativeNotifyVideoFrameAvailable()
                 }
-                val surface = Surface(st)
-                videoSurfaceTexture = st
+                val surface = Surface(registered)
+                videoSurfaceTexture = registered
                 videoSurface = surface
                 exo.setVideoSurface(surface)
-                Log.i(TAG, "Bound ExoPlayer to native OES texture #$texId")
+                Log.i(TAG, "Bound ExoPlayer to EGL-owned SurfaceTexture")
             } else {
-                Log.w(TAG, "Native OES texture unavailable (non-VR device or OpenXR init pending)")
+                Log.w(TAG, "EGL-owned SurfaceTexture unavailable (non-VR device or OpenXR init pending)")
             }
         }
+    }
+
+    private fun findPrivateLanIpv4(): InetAddress {
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && addr.isSiteLocalAddress) {
+                        return addr
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return InetAddress.getByName("127.0.0.1")
     }
 
     private fun setupRemoteServer() {
-        remoteServer = RemoteControlServer(
+        val bindAddr = findPrivateLanIpv4()
+        val srv = RemoteControlServer(
             port = 8787,
-            getState = { state },
-            onPlayUrl = { url -> runOnUiThread { playUrl(url) } },
+            getState = {
+                state.copy(
+                    mode3d = NativeXrBridge.nativeGetMode3d(),
+                    depthStrength = NativeXrBridge.nativeGetDepthStrength(),
+                    isPlaying = player?.isPlaying ?: state.isPlaying,
+                )
+            },
+            onPlayUrl = { url -> playUrl(url) },
             onUpdate3d = { enabled, strength ->
+                val curMode = enabled ?: NativeXrBridge.nativeGetMode3d()
+                val curStrength = strength ?: NativeXrBridge.nativeGetDepthStrength()
+                state = state.copy(mode3d = curMode, depthStrength = curStrength)
+                NativeXrBridge.nativeSet3dParams(curMode, curStrength)
+            },
+            onSearch = { query ->
+                youtubeSearch.search(query).map {
+                    RemoteSearchResult(
+                        title = it.title,
+                        url = it.url,
+                        thumbnailUrl = it.thumbnailUrl.ifBlank { null },
+                        durationSec = it.durationSec,
+                    )
+                }
+            },
+            onPlayPause = {
+                player?.let { p ->
+                    if (p.isPlaying) p.pause() else p.play()
+                    state = state.copy(isPlaying = p.isPlaying)
+                }
+            },
+            onSeek = { posMs ->
+                player?.seekTo(posMs.coerceAtLeast(0L))
+                startDepthPipeline()
+            },
+            onUpdateScreen = { dist, width ->
                 val next = state.copy(
-                    mode3d = enabled ?: state.mode3d,
-                    depthStrength = strength ?: state.depthStrength,
+                    screenDistanceMeters = dist ?: state.screenDistanceMeters,
+                    screenWidthMeters = width ?: state.screenWidthMeters,
                 )
                 state = next
-                NativeXrBridge.nativeSet3dParams(next.mode3d, next.depthStrength)
+                NativeXrBridge.nativeSetScreenGeometry(next.screenDistanceMeters, next.screenWidthMeters)
             },
-        ).also { it.start() }
-    }
-
-    /**
-     * Stage 1 async depth uploader.
-     * Workstream B will replace the synthetic bitmap capture with direct GPU/PixelCopy
-     * or ImageReader sampling from the active video frame.
-     */
-    private fun startFallbackDepthLoop() {
-        depthLoopJob = scope.launch(Dispatchers.Default) {
-            val engine = depthEngine ?: return@launch
-            val dummy = android.graphics.Bitmap.createBitmap(
-                engine.inputWidth,
-                engine.inputHeight,
-                android.graphics.Bitmap.Config.ARGB_8888,
-            )
-            try {
-                while (isActive) {
-                    val depth = engine.estimate(dummy)
-                    NativeXrBridge.nativeUploadDepthMap(depth.width, depth.height, depth.pixels)
-                    delay(100)
-                }
-            } finally {
-                dummy.recycle()
-            }
-        }
+            getPlaybackState = {
+                val p = player
+                val dur = p?.duration?.takeIf { it > 0L }
+                RemotePlaybackState(
+                    isPlaying = p?.isPlaying ?: false,
+                    positionMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                    durationMs = dur,
+                )
+            },
+            bindAddress = bindAddr,
+        )
+        srv.start()
+        remoteServer = srv
+        Log.i(TAG, "RemoteControlServer started on ${bindAddr.hostAddress}:8787")
     }
 
     private fun playUrl(inputUrl: String) {
@@ -149,6 +199,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val resolved = withContext(Dispatchers.IO) { sourceRegistry.resolve(inputUrl) }
                 state = state.copy(currentUrl = inputUrl)
+                startDepthPipeline()
                 player?.apply {
                     setMediaItem(MediaItem.fromUri(resolved.streamUrl))
                     prepare()
@@ -156,7 +207,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 NativeXrBridge.nativeSet3dParams(state.mode3d, state.depthStrength)
                 NativeXrBridge.nativeSetScreenGeometry(state.screenDistanceMeters, state.screenWidthMeters)
-                Log.i(TAG, "Playing resolved stream: ${resolved.title}")
+                Log.i(TAG, "Playing resolved stream: ${resolved.title} (live=${resolved.isLive})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to resolve/play URL ($inputUrl): ${e.message}")
             }
@@ -164,12 +215,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        depthLoopJob?.cancel()
+        // Strict teardown order required by Workstreams B & C:
+        // 1. Stop remote server & unregister frame callback
         remoteServer?.stop()
+        NativeXrBridge.setFrameCallback(null)
+        // 2. Close depth pipeline worker cleanly before nativeStop
+        depthPipeline?.close()
+        depthPipeline = null
+        // 3. Detach ExoPlayer surface & clear SurfaceTexture listener (do NOT release EGL-owned SurfaceTexture)
+        player?.setVideoSurface(null)
         player?.release()
+        player = null
+        videoSurfaceTexture?.setOnFrameAvailableListener(null)
+        videoSurfaceTexture = null
         videoSurface?.release()
-        videoSurfaceTexture?.release()
-        depthEngine?.close()
+        videoSurface = null
+        // 4. Release native SurfaceTexture & stop OpenXR thread
+        NativeXrBridge.nativeReleaseVideoSurfaceTexture()
         NativeXrBridge.nativeStop()
         scope.cancel()
         super.onDestroy()

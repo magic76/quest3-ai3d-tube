@@ -136,7 +136,7 @@ class YouTubeSource : VideoSource {
                     title = item.name,
                     url = url,
                     thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url.orEmpty(),
-                    durationSec = item.duration.takeIf { it >= 0 && it.streamType != StreamType.LIVE_STREAM },
+                    durationSec = item.duration.takeIf { d -> d >= 0 && item.streamType != StreamType.LIVE_STREAM },
                 )
             }
             .distinctBy { it.url }

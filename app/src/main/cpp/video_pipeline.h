@@ -8,6 +8,7 @@ uint64_t gPublishedGeneration = 0;
 jobject gSurface = nullptr; // global reference, protected by gSurfaceMutex
 jobject gBridge = nullptr;  // global reference, nativeStart -> joined nativeStop
 std::atomic<bool> gSamplingEnabled{false};
+std::atomic<uint64_t> gSamplingEpoch{0};
 std::atomic<bool> gCurvedScreen{true};
 
 bool clearJavaException(JNIEnv* env, const char* operation) {
@@ -111,11 +112,19 @@ struct FrameSampler {
     uint64_t pendingGeneration = 0;
     std::chrono::steady_clock::time_point last{};
     bool usable = false;
+    uint64_t pendingEpoch = 0;
+    std::mutex dispatchMutex;
+    std::condition_variable dispatchCv;
+    std::array<jbyte, kBytes> dispatchBytes{};
+    bool dispatchBusy = false, dispatchStop = false;
+    jlong dispatchTimestamp = 0;
+    uint64_t dispatchEpoch = 0;
+    std::thread worker;
 
     void init(JNIEnv* env) {
         if (!gBridge) return;
         jclass bridgeClass = env->GetObjectClass(gBridge);
-        callback = env->GetMethodID(bridgeClass, "onNativeVideoFrame", "([BJ)V");
+        callback = env->GetMethodID(bridgeClass, "onNativeVideoFrame", "([BJJ)V");
         env->DeleteLocalRef(bridgeClass);
         if (clearJavaException(env, "frame callback lookup") || !callback) return;
         GLuint vs = compileShader(GL_VERTEX_SHADER, kSampleVertexShader);
@@ -145,9 +154,38 @@ struct FrameSampler {
         glBufferData(GL_PIXEL_PACK_BUFFER, kBytes, nullptr, GL_STREAM_READ);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glGenVertexArrays(1, &vao);
+        if (usable) worker = std::thread([this] { dispatchLoop(); });
     }
 
-    void tick(JNIEnv* env, const VideoSurface& video, bool newFrame) {
+    void dispatchLoop() {
+        JNIEnv* env = nullptr;
+        if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        for (;;) {
+            std::unique_lock<std::mutex> lock(dispatchMutex);
+            dispatchCv.wait(lock, [this] { return dispatchStop || dispatchBusy; });
+            if (dispatchStop) break;
+            const jlong ts = dispatchTimestamp;
+            const uint64_t epoch = dispatchEpoch;
+            lock.unlock();
+            // Buffer remains exclusively owned by this worker until busy clears.
+            if (gSamplingEnabled.load() && epoch == gSamplingEpoch.load()) {
+                jbyteArray bytes = env->NewByteArray(kBytes);
+                if (!clearJavaException(env, "sample array") && bytes) {
+                    env->SetByteArrayRegion(bytes, 0, kBytes, dispatchBytes.data());
+                    if (!clearJavaException(env, "sample copy")) {
+                        env->CallVoidMethod(gBridge, callback, bytes, ts, static_cast<jlong>(epoch));
+                        clearJavaException(env, "sample dispatch");
+                    }
+                    env->DeleteLocalRef(bytes);
+                }
+            }
+            lock.lock();
+            dispatchBusy = false;
+        }
+        gVm->DetachCurrentThread();
+    }
+
+    void tick(const VideoSurface& video, bool newFrame) {
         if (!usable) return;
         bool enabled = gSamplingEnabled.load();
         if (fence) {
@@ -157,29 +195,32 @@ struct FrameSampler {
             glDeleteSync(fence);
             fence = nullptr;
             if (status == GL_WAIT_FAILED) { usable = false; return; }
-            if (enabled && video.ready && pendingGeneration == gPublishedGeneration) {
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-                const void* data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kBytes, GL_MAP_READ_BIT);
-                if (data) {
-                    jbyteArray bytes = env->NewByteArray(kBytes);
-                    if (!clearJavaException(env, "sample array") && bytes) {
-                        env->SetByteArrayRegion(bytes, 0, kBytes, static_cast<const jbyte*>(data));
-                        bool copied = !clearJavaException(env, "sample copy");
-                        if (glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE && copied) {
-                            env->CallVoidMethod(gBridge, callback, bytes, pendingTimestamp);
-                            clearJavaException(env, "sample dispatch");
+            if (enabled && video.ready && pendingGeneration == gPublishedGeneration &&
+                pendingEpoch == gSamplingEpoch.load()) {
+                std::unique_lock<std::mutex> lock(dispatchMutex, std::try_to_lock);
+                if (lock && !dispatchBusy) {
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+                    const void* data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kBytes, GL_MAP_READ_BIT);
+                    if (data) {
+                        std::memcpy(dispatchBytes.data(), data, kBytes);
+                        if (glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE) {
+                            dispatchTimestamp = pendingTimestamp;
+                            dispatchEpoch = pendingEpoch;
+                            dispatchBusy = true;
+                            dispatchCv.notify_one();
                         }
-                        env->DeleteLocalRef(bytes);
-                    } else {
-                        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
                     }
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
                 }
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             }
         }
         auto now = std::chrono::steady_clock::now();
         if (!enabled || !newFrame || !video.ready ||
             now - last < std::chrono::milliseconds(40)) return;
+        {
+            std::unique_lock<std::mutex> lock(dispatchMutex, std::try_to_lock);
+            if (!lock || dispatchBusy) return;
+        }
         last = now;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, kSize, kSize);
@@ -196,12 +237,16 @@ struct FrameSampler {
         if (!fence) usable = false;
         pendingTimestamp = video.timestampNs;
         pendingGeneration = gPublishedGeneration;
+        pendingEpoch = gSamplingEpoch.load();
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glFlush();
     }
 
     void close() {
+        { std::lock_guard<std::mutex> lock(dispatchMutex); dispatchStop = true; }
+        dispatchCv.notify_one();
+        if (worker.joinable()) worker.join();
         if (fence) glDeleteSync(fence);
         glDeleteBuffers(1, &pbo);
         glDeleteVertexArrays(1, &vao);

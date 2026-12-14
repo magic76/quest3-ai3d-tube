@@ -58,7 +58,7 @@ private object YouTubeExtractor {
     init { NewPipe.init(PublicDownloader) }
 
     fun stream(url: String): StreamInfo = StreamInfo.getInfo(ServiceList.YouTube, url)
-    fun search(query: String): SearchInfo = SearchInfo.getInfo(ServiceList.YouTube, query)
+    fun search(query: String): SearchInfo = SearchInfo.getInfo(ServiceList.YouTube, ServiceList.YouTube.searchQHFactory.fromQuery(query))
 }
 
 internal data class MuxedVideo(val url: String, val width: Int, val height: Int)
@@ -87,8 +87,9 @@ class YouTubeSource : VideoSource {
 
     override suspend fun resolve(inputUrl: String): ResolvedStream = withContext(Dispatchers.IO) {
         val info = YouTubeExtractor.stream(YouTubeUrls.normalize(inputUrl))
-        require(info.contentAvailability == ContentAvailability.AVAILABLE &&
-            info.ageLimit <= 0 &&
+        require((info.contentAvailability == ContentAvailability.AVAILABLE ||
+            info.contentAvailability == ContentAvailability.UNKNOWN) &&
+            info.ageLimit == 0 &&
             info.privacy == StreamExtractor.Privacy.PUBLIC) {
             "Only unrestricted public YouTube videos are supported"
         }

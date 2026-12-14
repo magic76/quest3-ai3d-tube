@@ -15,11 +15,13 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.magic76.ai3dtube.depth.VideoDepthPipeline
 import com.magic76.ai3dtube.source.VideoSourceRegistry
+import com.magic76.ai3dtube.source.YouTubeSearchResult
 import com.magic76.ai3dtube.source.YouTubeSearchService
 import com.magic76.ai3dtube.ui.ControlState
 import com.magic76.ai3dtube.ui.RemoteControlServer
 import com.magic76.ai3dtube.ui.RemotePlaybackState
 import com.magic76.ai3dtube.ui.RemoteSearchResult
+import com.magic76.ai3dtube.ui.VrPickerRenderer
 import com.magic76.ai3dtube.xr.NativeXrBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +50,55 @@ class MainActivity : AppCompatActivity() {
     private var state = ControlState()
     @Volatile
     private var qualityTier = 2 // 0=1080p, 1=1440p(2K), 2=2160p(4K)
+    @Volatile
+    private var relatedVideos: List<YouTubeSearchResult> = emptyList()
+    @Volatile
+    private var pickerItems: List<YouTubeSearchResult> = emptyList()
+    @Volatile
+    private var pickerTab = 0
+    @Volatile
+    private var remoteUrlLabel = "http://Quest3:8787"
+    private val playHistory = ArrayDeque<YouTubeSearchResult>()
+
+    private fun buildRecommendedList(): List<RemoteSearchResult> {
+        val combined = LinkedHashMap<String, YouTubeSearchResult>()
+        relatedVideos.forEach { combined.putIfAbsent(it.url, it) }
+        synchronized(playHistory) { playHistory.forEach { combined.putIfAbsent(it.url, it) } }
+        return combined.values.take(12).map {
+            RemoteSearchResult(
+                title = it.title,
+                url = it.url,
+                thumbnailUrl = it.thumbnailUrl.ifBlank { null },
+                durationSec = it.durationSec,
+            )
+        }
+    }
+
+    private fun refreshVrPicker(tabIndex: Int = pickerTab) {
+        pickerTab = tabIndex.coerceIn(0, VrPickerRenderer.TAB_LABELS.lastIndex)
+        scope.launch {
+            try {
+                if (pickerTab == 0) {
+                    val items = relatedVideos.ifEmpty {
+                        synchronized(playHistory) { playHistory.toList() }
+                    }
+                    pickerItems = items.take(6)
+                    val rgba = VrPickerRenderer.renderRgba(pickerItems, pickerTab, remoteUrlLabel)
+                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, rgba)
+                } else {
+                    val loadingRgba = VrPickerRenderer.renderRgba(emptyList(), pickerTab, remoteUrlLabel, loading = true)
+                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, loadingRgba)
+                    val query = VrPickerRenderer.TAB_QUERIES[pickerTab]
+                    val results = withContext(Dispatchers.IO) { youtubeSearch.search(query) }.take(6)
+                    pickerItems = results
+                    val rgba = VrPickerRenderer.renderRgba(pickerItems, pickerTab, remoteUrlLabel)
+                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, rgba)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to refresh VR picker: ${e.message}")
+            }
+        }
+    }
 
     private fun maxHeightForTier(tier: Int): Int = when (tier) {
         0 -> 1080
@@ -85,6 +136,20 @@ class MainActivity : AppCompatActivity() {
                         val resumePos = p.currentPosition.coerceAtLeast(0L)
                         Log.i(TAG, "Cycling quality tier -> ${maxHeightForTier(qualityTier)}p at ${resumePos}ms")
                         playUrl(state.currentUrl, resumePos)
+                    }
+                    NativeXrBridge.GESTURE_OPEN_PICKER -> {
+                        refreshVrPicker(pickerTab)
+                    }
+                    in NativeXrBridge.GESTURE_PICK_TAB_BASE until (NativeXrBridge.GESTURE_PICK_TAB_BASE + 4) -> {
+                        val tab = action - NativeXrBridge.GESTURE_PICK_TAB_BASE
+                        refreshVrPicker(tab)
+                    }
+                    in NativeXrBridge.GESTURE_PICK_VIDEO_BASE until (NativeXrBridge.GESTURE_PICK_VIDEO_BASE + 6) -> {
+                        val idx = action - NativeXrBridge.GESTURE_PICK_VIDEO_BASE
+                        pickerItems.getOrNull(idx)?.let { chosen ->
+                            Log.i(TAG, "VR Picker selected: ${chosen.title} (${chosen.url})")
+                            playUrl(chosen.url)
+                        }
                     }
                 }
             }
@@ -237,10 +302,13 @@ class MainActivity : AppCompatActivity() {
                 )
             },
             bindAddress = bindAddr,
+            requirePairing = false,
+            getRecommended = { buildRecommendedList() },
         )
         srv.start()
         remoteServer = srv
-        Log.i(TAG, "RemoteControlServer started on ${bindAddr.hostAddress}:8787")
+        remoteUrlLabel = "http://${bindAddr.hostAddress}:8787"
+        Log.i(TAG, "RemoteControlServer started on ${bindAddr.hostAddress}:8787 (LAN direct)")
     }
 
     private fun playUrl(inputUrl: String, seekMs: Long = 0L) {
@@ -267,7 +335,16 @@ class MainActivity : AppCompatActivity() {
                 NativeXrBridge.nativeSetQualityTier(qualityTier)
                 NativeXrBridge.nativeSet3dParams(state.mode3d, state.depthStrength)
                 NativeXrBridge.nativeSetScreenGeometry(state.screenDistanceMeters, state.screenWidthMeters)
-                Log.i(TAG, "Playing resolved stream: ${resolved.title} (${resolved.width}x${resolved.height}, cap=${maxH}p, mergedAudio=${resolved.audioStreamUrl != null})")
+                if (resolved.relatedItems.isNotEmpty()) {
+                    relatedVideos = resolved.relatedItems
+                }
+                synchronized(playHistory) {
+                    playHistory.removeAll { it.url == inputUrl }
+                    playHistory.addFirst(YouTubeSearchResult(resolved.title, inputUrl, "", null))
+                    while (playHistory.size > 10) playHistory.removeLast()
+                }
+                if (pickerTab == 0) refreshVrPicker(0)
+                Log.i(TAG, "Playing resolved stream: ${resolved.title} (${resolved.width}x${resolved.height}, cap=${maxH}p, related=${resolved.relatedItems.size}, mergedAudio=${resolved.audioStreamUrl != null})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to resolve/play URL ($inputUrl): ${e.message}")
             }

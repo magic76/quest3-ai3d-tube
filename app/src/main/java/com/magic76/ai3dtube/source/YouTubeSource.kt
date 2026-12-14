@@ -120,7 +120,30 @@ class YouTubeSource : VideoSource {
             it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.content.startsWith("https://")
         }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { it.format == MediaFormat.M4A }.thenByDescending { it.averageBitrate })
             .firstOrNull()?.content
+        val related = info.relatedItems.asSequence()
+            .filterIsInstance<StreamInfoItem>()
+            .filter {
+                it.contentAvailability == ContentAvailability.AVAILABLE ||
+                    it.contentAvailability == ContentAvailability.UNKNOWN
+            }
+            .mapNotNull { item ->
+                val url = try {
+                    YouTubeUrls.normalize(item.url)
+                } catch (_: IllegalArgumentException) {
+                    return@mapNotNull null
+                }
+                YouTubeSearchResult(
+                    title = item.name,
+                    url = url,
+                    thumbnailUrl = item.thumbnails.maxByOrNull { it.width }?.url.orEmpty(),
+                    durationSec = item.duration.takeIf { it >= 0 && it.streamType != StreamType.LIVE_STREAM },
+                )
+            }
+            .distinctBy { it.url }
+            .take(12)
+            .toList()
         selectYouTubeStream(info.name, live, mp4, info.hlsUrl, videoOnly, bestAudio, maxHeight)
+            .copy(relatedItems = related)
     }
 }
 

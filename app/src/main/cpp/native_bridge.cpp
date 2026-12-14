@@ -38,12 +38,19 @@ std::atomic<float> gScreenWidth{3.6f};
 std::atomic<bool> gVideoFrameDirty{false};
 std::atomic<bool> gIsPlaying{true};
 std::atomic<int> gQualityTier{2}; // 0=1080p, 1=2K(1440p), 2=4K(2160p)
+std::atomic<bool> gPickerVisible{false};
 
 std::mutex gDepthMutex;
 std::vector<uint8_t> gDepthStaging;
 int gDepthW = 256;
 int gDepthH = 256;
 bool gDepthDirty = false;
+
+std::mutex gPickerMutex;
+std::vector<uint8_t> gPickerStaging;
+int gPickerW = 1024;
+int gPickerH = 640;
+bool gPickerDirty = false;
 
 std::thread gXrThread;
 std::mutex gLifecycleMutex;
@@ -236,8 +243,8 @@ void runOpenXrLoop() {
         closeEgl(); gVm->DetachCurrentThread(); return;
     }
 
-    // 2. Create GL_TEXTURE_EXTERNAL_OES for ExoPlayer + R8 depth texture
-    GLuint videoTex = 0, depthTex = 0;
+    // 2. Create GL_TEXTURE_EXTERNAL_OES for ExoPlayer + R8 depth texture + RGBA picker texture
+    GLuint videoTex = 0, depthTex = 0, pickerTex = 0;
     glGenTextures(1, &videoTex);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTex);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -247,6 +254,13 @@ void runOpenXrLoop() {
 
     glGenTextures(1, &depthTex);
     glBindTexture(GL_TEXTURE_2D, depthTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(1, &pickerTex);
+    glBindTexture(GL_TEXTURE_2D, pickerTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -534,6 +548,17 @@ void runOpenXrLoop() {
                 depthReady = true;
             }
         }
+        // Upload latest VR picker texture if available
+        {
+            std::unique_lock<std::mutex> lk(gPickerMutex, std::try_to_lock);
+            if (lk && gPickerDirty && !gPickerStaging.empty()) {
+                glBindTexture(GL_TEXTURE_2D, pickerTex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gPickerW, gPickerH, 0, GL_RGBA, GL_UNSIGNED_BYTE, gPickerStaging.data());
+                gPickerDirty = false;
+                hands.pickerTexReady = true;
+            }
+        }
 
         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState frameState{XR_TYPE_FRAME_STATE};
@@ -609,7 +634,7 @@ void runOpenXrLoop() {
 
                 glBindVertexArray(vao);
                 if (video.ready) glDrawArrays(GL_TRIANGLE_STRIP, 0, cinema::kVertexCount);
-                hands.render(mvp.m, gScreenDist.load(), gScreenWidth.load(), gMode3d.load(), strength);
+                hands.render(mvp.m, gScreenDist.load(), gScreenWidth.load(), gMode3d.load(), strength, pickerTex);
                 glFlush();
 
                 XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -653,6 +678,7 @@ void runOpenXrLoop() {
     glDeleteProgram(prog);
     glDeleteTextures(1, &videoTex);
     glDeleteTextures(1, &depthTex);
+    glDeleteTextures(1, &pickerTex);
     closeEgl();
     gVm->DetachCurrentThread();
 }
@@ -725,6 +751,25 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetPlayingState(JNIEnv*, jobje
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetQualityTier(JNIEnv*, jobject, jint tier) {
     gQualityTier.store(tier);
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadPickerRgba(
+    JNIEnv* env, jobject, jint width, jint height, jbyteArray rgba) {
+    if (!rgba || width <= 0 || height <= 0 || width > 2048 || height > 2048) return;
+    jsize len = env->GetArrayLength(rgba);
+    if (static_cast<int64_t>(width) * height * 4 != len) return;
+    std::lock_guard<std::mutex> lk(gPickerMutex);
+    gPickerW = width;
+    gPickerH = height;
+    gPickerStaging.resize(static_cast<size_t>(len));
+    env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(gPickerStaging.data()));
+    gPickerDirty = true;
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetPickerVisible(JNIEnv*, jobject, jboolean visible) {
+    gPickerVisible.store(visible == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL

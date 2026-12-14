@@ -12,6 +12,7 @@ data class ResolvedStream(
     val width: Int = 1920,
     val height: Int = 1080,
     val audioStreamUrl: String? = null,
+    val relatedItems: List<YouTubeSearchResult> = emptyList(),
 )
 
 interface VideoSource {

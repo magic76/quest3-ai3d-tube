@@ -54,6 +54,8 @@ class RemoteControlServer(
     private val getPlaybackState: (() -> RemotePlaybackState)? = null,
     private val bindAddress: InetAddress = InetAddress.getByName("127.0.0.1"),
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val requirePairing: Boolean = true,
+    private val getRecommended: (() -> List<RemoteSearchResult>)? = null,
 ) {
     private val random = SecureRandom()
     private var code: String? = null
@@ -92,7 +94,7 @@ class RemoteControlServer(
 
     @Synchronized
     private fun authorized(candidate: String?): Boolean =
-        serverSocket != null && matches(token, candidate)
+        serverSocket != null && (!requirePairing || matches(token, candidate))
 
     @Synchronized
     private fun unpair(candidate: String?): Boolean {
@@ -262,12 +264,21 @@ class RemoteControlServer(
             return Reply(200, """{"ok":true}""")
         }
         val query = parseQuery(target.substringAfter('?', ""))
-        if (path == "/status" || path == "/search") {
+        if (path == "/status" || path == "/search" || path == "/recommended") {
             if (method != "GET") return error(405, "GET required")
         } else if (path in setOf("/play", "/3d", "/play-pause", "/seek", "/screen")) {
             if (method != "POST" && !(method == "GET" && path in setOf("/play", "/3d")))
                 return error(405, "POST required")
         } else return error(404, "Unknown endpoint")
+
+        if (path == "/recommended") {
+            val items = (getRecommended?.invoke() ?: emptyList()).take(15)
+            return Reply(200, """{"ok":true,"results":[""" + items.joinToString(",") {
+                """{"title":""" + json(it.title) + ""","url":""" + json(it.url) +
+                    ""","thumbnailUrl":""" + nullableJson(it.thumbnailUrl) +
+                    ""","durationSec":""" + (it.durationSec?.takeIf { d -> d >= 0 } ?: "null") + "}"
+            } + "]}")
+        }
 
         if (path == "/search") {
             val search = onSearch ?: return error(501, "Search not connected")

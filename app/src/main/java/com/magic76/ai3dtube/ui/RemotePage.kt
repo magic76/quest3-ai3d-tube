@@ -34,6 +34,8 @@ small{color:#adb9cb}#message{min-height:1.5em;white-space:pre-wrap} [hidden]{dis
 <label for="query">搜尋 YouTube</label>
 <form id="searchForm"><input id="query" type="search" maxlength="200" placeholder="影片名稱或關鍵字" required><button id="searchButton">搜尋</button></form>
 <div id="results"></div>
+<h2 style="margin-top:16px">相關推薦 / 最近播放</h2>
+<div id="recommended"></div>
 </section>
 <section><h2>目前播放</h2><p id="currentUrl"></p>
 <button id="togglePlay">播放／暫停</button>
@@ -54,14 +56,16 @@ small{color:#adb9cb}#message{min-height:1.5em;white-space:pre-wrap} [hidden]{dis
 <script>
 'use strict';
 const el = id => document.getElementById(id);
-let token = '', state = null, busy = false, refreshing = false, searching = false;
+let token = '', openLan = false, state = null, busy = false, refreshing = false, searching = false;
 try { token = sessionStorage.getItem('questRemoteSession') || ''; } catch (_) {}
 function remember(value) {
   token = value;
   try { if (value) sessionStorage.setItem('questRemoteSession', value); else sessionStorage.removeItem('questRemoteSession'); } catch (_) {}
-  el('pairing').hidden = !!value;
-  el('controls').hidden = !value;
-  el('connection').textContent = value ? '已配對' : '尚未配對';
+  const ready = !!value || openLan;
+  el('pairing').hidden = ready;
+  el('controls').hidden = !ready;
+  el('disconnect').hidden = openLan;
+  el('connection').textContent = openLan ? '已連線（區網直連）' : (value ? '已配對' : '尚未配對');
 }
 function message(text) { el('message').textContent = text; }
 async function api(path, method = 'GET', extra = {}) {
@@ -104,20 +108,38 @@ function render(s) {
   el('dist').disabled = el('width').disabled = !s.canScreen;
 }
 async function refresh() {
-  if (!token || busy || refreshing) return;
+  if ((!token && !openLan) || busy || refreshing) return;
   refreshing = true;
   const session = token;
-  try { const s = await api('/status'); if (session === token && !busy) render(s); }
+  try { const s = await api('/status'); if ((openLan || session === token) && !busy) render(s); }
   catch (e) { message(e.message); }
   finally { refreshing = false; }
 }
+async function loadRecommended() {
+  if (!token && !openLan) return;
+  try {
+    const data = await api('/recommended');
+    const box = el('recommended');
+    box.replaceChildren();
+    for (const item of data.results || []) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'result';
+      if (item.thumbnailUrl && /^https:\/\//i.test(item.thumbnailUrl)) {
+        const img = document.createElement('img'); img.src = item.thumbnailUrl; img.alt = ''; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; b.append(img);
+      }
+      const title = document.createElement('span');
+      title.textContent = item.title + (item.durationSec == null ? '' : ' · ' + clock(item.durationSec * 1000));
+      b.append(title); b.onclick = () => play(item.url); box.append(b);
+    }
+  } catch (_) {}
+}
 async function command(path, notice = '') {
-  if (!token || busy) return;
+  if ((!token && !openLan) || busy) return;
   busy = true;
   try {
     const result = await api(path, 'POST');
     if ('mode3d' in result) render(result);
     message(notice);
+    if (path.startsWith('/play?')) setTimeout(loadRecommended, 2500);
   } catch (e) { message(e.message); }
   finally { busy = false; await refresh(); }
 }
@@ -175,7 +197,25 @@ for (const id of ['seek','strength','dist','width']) {
   });
   slider.addEventListener('pointercancel', () => { editing.delete(id); refresh(); });
 }
-remember(token); refresh(); setInterval(refresh, 1000);
+(async () => {
+  if (!token) {
+    try {
+      const s = await api('/status');
+      openLan = true;
+      remember('');
+      render(s);
+      loadRecommended();
+    } catch (_) {
+      remember('');
+    }
+  } else {
+    remember(token);
+    await refresh();
+    loadRecommended();
+  }
+  setInterval(refresh, 1000);
+  setInterval(loadRecommended, 8000);
+})();
 </script>
 </body>
 </html>

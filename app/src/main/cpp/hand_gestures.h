@@ -1,11 +1,9 @@
 #pragma once
 // Included by native_bridge.cpp inside its anonymous namespace.
-// Native Meta Quest 3 Hand Tracking Gestures + 3D Stereo Hand Skeleton & Aim Ray Visualizer!
-// - Both hands rendered as glowing 3D bone lines + fingertip/pinch orbs in stereo space
-// - Right index quick pinch (< 0.65s, < 7cm move): toggle 2D / 3D
-// - Right index pinch + vertical drag (> 7cm): adjust 3D depth strength (0.00..0.08)
-// - Left index quick pinch (< 0.65s, < 7cm move): play / pause
-// - Left index pinch + horizontal drag (> 7cm): adjust cinema screen width (2.0m..6.0m)
+// Quest 3 Visible 3D Hands + Laser-Clickable 3D VR Control Button Dock!
+// NO free-air pinch triggers (prevents accidental pauses/toggles).
+// Point either hand's laser ray at a button below the screen and pinch to click:
+//   [0] Play/Pause   [1] -10s   [2] +10s   [3] 3D/2D   [4] 3D-   [5] 3D+   [6] Flat/Curved
 
 static const char* kHandVertexShader = R"GLSL(#version 300 es
 precision highp float;
@@ -27,22 +25,19 @@ void main() {
 }
 )GLSL";
 
-// Bone pairs connecting XR_HAND_JOINT_* indices (26 joints total)
 static constexpr int kHandBones[][2] = {
-    // Thumb
     {1, 2}, {2, 3}, {3, 4}, {4, 5},
-    // Index
     {1, 6}, {6, 7}, {7, 8}, {8, 9}, {9, 10},
-    // Middle
     {1, 11}, {11, 12}, {12, 13}, {13, 14}, {14, 15},
-    // Ring
     {1, 16}, {16, 17}, {17, 18}, {18, 19}, {19, 20},
-    // Little
     {1, 21}, {21, 22}, {22, 23}, {23, 24}, {24, 25},
 };
 
 struct HandGestures {
     static constexpr int kActionPlayPause = 1;
+    static constexpr int kActionRewind10s = 2;
+    static constexpr int kActionForward10s = 3;
+    static constexpr int kNumButtons = 7;
 
     PFN_xrCreateHandTrackerEXT createTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT destroyTracker = nullptr;
@@ -52,34 +47,45 @@ struct HandGestures {
     jmethodID onGestureMethod = nullptr;
     bool enabled = false;
 
-    // Visual hand rendering state
     GLuint prog = 0, vao = 0, vbo = 0;
     GLint locMvp = -1, locColor = -1, locPointSize = -1;
 
     struct HandVisual {
         bool active = false;
         bool pinching = false;
+        bool prevPinching = false;
         XrVector3f joints[XR_HAND_JOINT_COUNT_EXT]{};
         bool jointValid[XR_HAND_JOINT_COUNT_EXT]{};
         bool aimValid = false;
         XrPosef aimPose{};
+        bool hitValid = false;
+        XrVector3f hitPos{};
+        int hoveredBtn = -1;
     };
     HandVisual leftVis;
     HandVisual rightVis;
+    std::chrono::steady_clock::time_point lastClickTime{};
 
-    struct PinchState {
-        bool pinching = false;
-        bool dragged = false;
-        std::chrono::steady_clock::time_point startTime{};
-        float startX = 0.0f;
-        float startY = 0.0f;
-        float baseValue = 0.0f;
+    struct BtnRect {
+        float x0, y0, x1, y1, z;
     };
-    PinchState leftPinch;
-    PinchState rightPinch;
+
+    void computeButtons(float screenDist, float screenWidth, BtnRect out[kNumButtons]) const {
+        const float halfH = screenWidth * 0.5f * (9.0f / 16.0f);
+        const float btnW = 0.24f;
+        const float btnH = 0.16f;
+        const float gap = 0.04f;
+        const float totalW = kNumButtons * btnW + (kNumButtons - 1) * gap;
+        const float startX = -totalW * 0.5f;
+        const float y0 = -halfH - 0.30f;
+        const float z = -screenDist + 0.08f;
+        for (int i = 0; i < kNumButtons; ++i) {
+            const float x0 = startX + i * (btnW + gap);
+            out[i] = { x0, y0, x0 + btnW, y0 + btnH, z };
+        }
+    }
 
     void init(JNIEnv* env, XrInstance instance, XrSession session, bool hasExt) {
-        // Initialize simple 3D line/point shader for hands + HUD bar
         GLuint vs = compileShader(GL_VERTEX_SHADER, kHandVertexShader);
         GLuint fs = compileShader(GL_FRAGMENT_SHADER, kHandFragmentShader);
         prog = glCreateProgram();
@@ -116,7 +122,7 @@ struct HandGestures {
         ci.hand = XR_HAND_RIGHT_EXT;
         createTracker(session, &ci, &rightTracker);
         enabled = (leftTracker != XR_NULL_HANDLE || rightTracker != XR_NULL_HANDLE);
-        if (enabled) LOGI("Quest Hand Tracking + 3D Hand Visualizer enabled (L=%d R=%d)", leftTracker != XR_NULL_HANDLE, rightTracker != XR_NULL_HANDLE);
+        if (enabled) LOGI("Quest Hand Tracking + 3D Button Dock enabled (L=%d R=%d)", leftTracker != XR_NULL_HANDLE, rightTracker != XR_NULL_HANDLE);
     }
 
     void dispatchAction(JNIEnv* env, int action) {
@@ -125,12 +131,61 @@ struct HandGestures {
         clearJavaException(env, "gesture action dispatch");
     }
 
-    void pollHand(JNIEnv* env, XrHandTrackerEXT tracker, XrSpace space, XrTime time, bool isRight) {
+    void triggerButton(JNIEnv* env, int btnIdx) {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<float>(now - lastClickTime).count() < 0.35f) return;
+        lastClickTime = now;
+        switch (btnIdx) {
+            case 0:
+                LOGI("3D Button: Play/Pause");
+                dispatchAction(env, kActionPlayPause);
+                break;
+            case 1:
+                LOGI("3D Button: Rewind -10s");
+                dispatchAction(env, kActionRewind10s);
+                break;
+            case 2:
+                LOGI("3D Button: Forward +10s");
+                dispatchAction(env, kActionForward10s);
+                break;
+            case 3: {
+                const bool next = !gMode3d.load();
+                gMode3d.store(next);
+                LOGI("3D Button: 3D/2D -> %d", next ? 1 : 0);
+                break;
+            }
+            case 4: {
+                const float next = std::clamp(gDepthStrength.load() - 0.004f, 0.0f, 0.035f);
+                gDepthStrength.store(next);
+                LOGI("3D Button: Depth- -> %.4f", next);
+                break;
+            }
+            case 5: {
+                const float next = std::clamp(gDepthStrength.load() + 0.004f, 0.0f, 0.035f);
+                gDepthStrength.store(next);
+                LOGI("3D Button: Depth+ -> %.4f", next);
+                break;
+            }
+            case 6: {
+                const bool next = !gCurvedScreen.load();
+                gCurvedScreen.store(next);
+                LOGI("3D Button: Curved -> %d", next ? 1 : 0);
+                break;
+            }
+        }
+    }
+
+    void pollHand(JNIEnv* env, XrHandTrackerEXT tracker, XrSpace space, XrTime time, const BtnRect btns[kNumButtons], bool isRight) {
         HandVisual& vis = isRight ? rightVis : leftVis;
         vis.active = false;
-        vis.pinching = false;
         vis.aimValid = false;
-        if (tracker == XR_NULL_HANDLE) return;
+        vis.hitValid = false;
+        vis.hoveredBtn = -1;
+        if (tracker == XR_NULL_HANDLE) {
+            vis.pinching = false;
+            vis.prevPinching = false;
+            return;
+        }
 
         XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
         li.baseSpace = space;
@@ -144,7 +199,8 @@ struct HandGestures {
         locs.jointLocations = joints;
 
         if (XR_FAILED(locateJoints(tracker, &li, &locs)) || !locs.isActive) {
-            if (isRight) rightPinch.pinching = false; else leftPinch.pinching = false;
+            vis.pinching = false;
+            vis.prevPinching = false;
             return;
         }
 
@@ -158,63 +214,55 @@ struct HandGestures {
         vis.aimValid = validAim;
         vis.aimPose = aim.aimPose;
 
-        // Detect pinch via Meta Aim flag OR direct thumb-tip (5) to index-tip (10) distance (< 2.4cm)
+        // Ray-plane intersection with button dock plane (z = btns[0].z)
+        if (validAim) {
+            const auto& q = aim.aimPose.orientation;
+            const auto& p = aim.aimPose.position;
+            const float fx = -2.0f * (q.x * q.z + q.w * q.y);
+            const float fy = -2.0f * (q.y * q.z - q.w * q.x);
+            const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+            if (fz < -0.1f) {
+                const float t = (btns[0].z - p.z) / fz;
+                if (t > 0.2f && t < 8.0f) {
+                    const float hx = p.x + fx * t;
+                    const float hy = p.y + fy * t;
+                    vis.hitValid = true;
+                    vis.hitPos = { hx, hy, btns[0].z + 0.01f };
+                    for (int i = 0; i < kNumButtons; ++i) {
+                        if (hx >= btns[i].x0 && hx <= btns[i].x1 && hy >= btns[i].y0 && hy <= btns[i].y1) {
+                            vis.hoveredBtn = i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         bool isPinch = validAim && ((aim.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0);
         if (!isPinch && vis.jointValid[5] && vis.jointValid[10]) {
             const float dx = vis.joints[5].x - vis.joints[10].x;
             const float dy = vis.joints[5].y - vis.joints[10].y;
             const float dz = vis.joints[5].z - vis.joints[10].z;
-            if (dx * dx + dy * dy + dz * dz < 0.024f * 0.024f) isPinch = true;
+            if (dx * dx + dy * dy + dz * dz < 0.022f * 0.022f) isPinch = true;
         }
         vis.pinching = isPinch;
 
-        const auto& palm = joints[XR_HAND_JOINT_PALM_EXT].pose.position;
-        const auto now = std::chrono::steady_clock::now();
-        PinchState& st = isRight ? rightPinch : leftPinch;
-
-        if (isPinch && !st.pinching) {
-            st.pinching = true;
-            st.dragged = false;
-            st.startTime = now;
-            st.startX = palm.x;
-            st.startY = palm.y;
-            st.baseValue = isRight ? gDepthStrength.load() : gScreenWidth.load();
-        } else if (isPinch && st.pinching) {
-            const float dx = palm.x - st.startX;
-            const float dy = palm.y - st.startY;
-            if (isRight && std::fabs(dy) > 0.07f) {
-                st.dragged = true;
-                const float next = std::clamp(st.baseValue + dy * 0.14f, 0.0f, 0.08f);
-                gDepthStrength.store(next);
-            } else if (!isRight && std::fabs(dx) > 0.07f) {
-                st.dragged = true;
-                const float nextW = std::clamp(st.baseValue + dx * 3.5f, 2.0f, 6.0f);
-                gScreenWidth.store(nextW);
-            }
-        } else if (!isPinch && st.pinching) {
-            const float heldSec = std::chrono::duration<float>(now - st.startTime).count();
-            if (!st.dragged && heldSec < 0.65f) {
-                if (isRight) {
-                    const bool next3d = !gMode3d.load();
-                    gMode3d.store(next3d);
-                    LOGI("Hand gesture: Right pinch -> mode3d=%d", next3d ? 1 : 0);
-                } else {
-                    LOGI("Hand gesture: Left pinch -> play/pause");
-                    dispatchAction(env, kActionPlayPause);
-                }
-            }
-            st.pinching = false;
-            st.dragged = false;
+        // Trigger ONLY on rising pinch edge while pointing at a button!
+        if (vis.pinching && !vis.prevPinching && vis.hoveredBtn >= 0) {
+            triggerButton(env, vis.hoveredBtn);
         }
+        vis.prevPinching = vis.pinching;
     }
 
     void tick(JNIEnv* env, XrSpace space, XrTime time, bool focused) {
         if (!enabled || !focused) return;
-        pollHand(env, leftTracker, space, time, false);
-        pollHand(env, rightTracker, space, time, true);
+        BtnRect btns[kNumButtons];
+        computeButtons(gScreenDist.load(), gScreenWidth.load(), btns);
+        pollHand(env, leftTracker, space, time, btns, false);
+        pollHand(env, rightTracker, space, time, btns, true);
     }
 
-    void drawLinesOrPoints(const float* mvp, const std::vector<float>& pts, GLenum mode, float r, float g, float b, float a, float ptSize) {
+    void drawGeom(const float* mvp, const std::vector<float>& pts, GLenum mode, float r, float g, float b, float a, float ptSize = 1.0f) {
         if (pts.empty() || !prog) return;
         glUseProgram(prog);
         glUniformMatrix4fv(locMvp, 1, GL_FALSE, mvp);
@@ -228,10 +276,73 @@ struct HandGestures {
         glDrawArrays(mode, 0, static_cast<GLsizei>(pts.size() / 3));
     }
 
+    void drawRect(const float* mvp, float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
+        std::vector<float> v = { x0, y0, z,  x1, y0, z,  x0, y1, z,  x1, y0, z,  x1, y1, z,  x0, y1, z };
+        drawGeom(mvp, v, GL_TRIANGLES, r, g, b, a);
+    }
+
+    void renderButtonIcon(const float* mvp, int idx, const BtnRect& b) {
+        const float cx = (b.x0 + b.x1) * 0.5f;
+        const float cy = (b.y0 + b.y1) * 0.5f;
+        const float z = b.z + 0.008f;
+        const float s = 0.042f;
+        switch (idx) {
+            case 0: // Play triangle / Pause bars
+                if (gIsPlaying.load()) {
+                    drawRect(mvp, cx - s * 0.65f, cy - s, cx - s * 0.2f, cy + s, z, 1, 1, 1, 1);
+                    drawRect(mvp, cx + s * 0.2f, cy - s, cx + s * 0.65f, cy + s, z, 1, 1, 1, 1);
+                } else {
+                    std::vector<float> tri = { cx - s * 0.6f, cy - s, z,  cx + s * 0.9f, cy, z,  cx - s * 0.6f, cy + s, z };
+                    drawGeom(mvp, tri, GL_TRIANGLES, 1, 1, 1, 1);
+                }
+                break;
+            case 1: { // Rewind <<
+                std::vector<float> t = {
+                    cx, cy - s*0.7f, z,  cx - s*0.9f, cy, z,  cx, cy + s*0.7f, z,
+                    cx + s*0.8f, cy - s*0.7f, z,  cx - s*0.1f, cy, z,  cx + s*0.8f, cy + s*0.7f, z
+                };
+                drawGeom(mvp, t, GL_TRIANGLES, 1, 1, 1, 1);
+                break;
+            }
+            case 2: { // Forward >>
+                std::vector<float> t = {
+                    cx - s*0.8f, cy - s*0.7f, z,  cx + s*0.1f, cy, z,  cx - s*0.8f, cy + s*0.7f, z,
+                    cx, cy - s*0.7f, z,  cx + s*0.9f, cy, z,  cx, cy + s*0.7f, z
+                };
+                drawGeom(mvp, t, GL_TRIANGLES, 1, 1, 1, 1);
+                break;
+            }
+            case 3: { // 3D stereo glasses icon (two bright lenses)
+                drawRect(mvp, cx - s*1.1f, cy - s*0.55f, cx - s*0.15f, cy + s*0.55f, z, 1, 1, 1, 1);
+                drawRect(mvp, cx + s*0.15f, cy - s*0.55f, cx + s*1.1f, cy + s*0.55f, z, 1, 1, 1, 1);
+                break;
+            }
+            case 4: // Minus -
+                drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
+                break;
+            case 5: // Plus +
+                drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
+                drawRect(mvp, cx - s*0.22f, cy - s, cx + s*0.22f, cy + s, z, 1, 1, 1, 1);
+                break;
+            case 6: { // Flat / Curved bar
+                if (gCurvedScreen.load()) {
+                    std::vector<float> arc = {
+                        cx - s*1.1f, cy - s*0.3f, z,  cx, cy + s*0.35f, z,
+                        cx, cy + s*0.35f, z,  cx + s*1.1f, cy - s*0.3f, z
+                    };
+                    glLineWidth(4.0f);
+                    drawGeom(mvp, arc, GL_LINES, 1, 1, 1, 1);
+                } else {
+                    drawRect(mvp, cx - s*1.1f, cy - s*0.18f, cx + s*1.1f, cy + s*0.18f, z, 1, 1, 1, 1);
+                }
+                break;
+            }
+        }
+    }
+
     void renderHand(const float* mvp, const HandVisual& vis) {
         if (!vis.active) return;
         std::vector<float> bonePts;
-        bonePts.reserve(sizeof(kHandBones) / sizeof(kHandBones[0]) * 6);
         for (const auto& pair : kHandBones) {
             const int a = pair[0], b = pair[1];
             if (vis.jointValid[a] && vis.jointValid[b]) {
@@ -240,7 +351,6 @@ struct HandGestures {
             }
         }
         std::vector<float> jointPts;
-        jointPts.reserve(XR_HAND_JOINT_COUNT_EXT * 3);
         for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i) {
             if (vis.jointValid[i]) {
                 jointPts.push_back(vis.joints[i].x);
@@ -251,62 +361,58 @@ struct HandGestures {
 
         glLineWidth(3.0f);
         if (vis.pinching) {
-            // Bright emerald green when pinching!
-            drawLinesOrPoints(mvp, bonePts, GL_LINES, 0.2f, 1.0f, 0.55f, 1.0f, 1.0f);
-            drawLinesOrPoints(mvp, jointPts, GL_POINTS, 0.5f, 1.0f, 0.7f, 1.0f, 12.0f);
+            drawGeom(mvp, bonePts, GL_LINES, 0.2f, 1.0f, 0.55f, 1.0f);
+            drawGeom(mvp, jointPts, GL_POINTS, 0.5f, 1.0f, 0.7f, 1.0f, 11.0f);
         } else {
-            // Crisp sky blue when open!
-            drawLinesOrPoints(mvp, bonePts, GL_LINES, 0.35f, 0.78f, 1.0f, 0.95f, 1.0f);
-            drawLinesOrPoints(mvp, jointPts, GL_POINTS, 0.75f, 0.92f, 1.0f, 1.0f, 9.0f);
+            drawGeom(mvp, bonePts, GL_LINES, 0.35f, 0.78f, 1.0f, 0.95f);
+            drawGeom(mvp, jointPts, GL_POINTS, 0.75f, 0.92f, 1.0f, 1.0f, 8.0f);
         }
 
-        // Aim ray from hand forward (1.2m) so user sees pointing direction
         if (vis.aimValid) {
-            const auto& q = vis.aimPose.orientation;
             const auto& p = vis.aimPose.position;
-            // Forward vector (-Z rotated by quaternion)
-            const float fx = -2.0f * (q.x * q.z + q.w * q.y);
-            const float fy = -2.0f * (q.y * q.z - q.w * q.x);
-            const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
-            const float len = 1.4f;
-            std::vector<float> ray = { p.x, p.y, p.z, p.x + fx * len, p.y + fy * len, p.z + fz * len };
-            drawLinesOrPoints(mvp, ray, GL_LINES, vis.pinching ? 0.2f : 0.45f, vis.pinching ? 1.0f : 0.85f, 1.0f, 0.75f, 1.0f);
-        }
-    }
-
-    // Minimal 3D HUD indicator bar right below the cinema screen:
-    // Left half = 3D Depth Strength fill bar (blue when 3D ON, gray when 2D)
-    void renderHudBar(const float* mvp, float screenDist, float screenWidth, bool mode3d, float strength) {
-        const float halfH = screenWidth * 0.5f * (9.0f / 16.0f);
-        const float barY = -halfH - 0.14f;
-        const float barH = 0.045f;
-        const float barW = 1.2f;
-        const float x0 = -barW * 0.5f;
-        const float z = -screenDist + 0.02f;
-
-        // Background track
-        std::vector<float> bg = {
-            x0, barY, z,  x0 + barW, barY, z,  x0, barY + barH, z,
-            x0 + barW, barY, z,  x0 + barW, barY + barH, z,  x0, barY + barH, z
-        };
-        drawLinesOrPoints(mvp, bg, GL_TRIANGLES, 0.16f, 0.19f, 0.26f, 0.9f, 1.0f);
-
-        // Active depth fill
-        const float ratio = std::clamp(strength / 0.08f, 0.04f, 1.0f);
-        const float x1 = x0 + barW * ratio;
-        std::vector<float> fg = {
-            x0, barY, z + 0.005f,  x1, barY, z + 0.005f,  x0, barY + barH, z + 0.005f,
-            x1, barY, z + 0.005f,  x1, barY + barH, z + 0.005f,  x0, barY + barH, z + 0.005f
-        };
-        if (mode3d) {
-            drawLinesOrPoints(mvp, fg, GL_TRIANGLES, 0.23f, 0.55f, 1.0f, 1.0f, 1.0f);
-        } else {
-            drawLinesOrPoints(mvp, fg, GL_TRIANGLES, 0.55f, 0.55f, 0.58f, 0.9f, 1.0f);
+            std::vector<float> ray;
+            if (vis.hitValid) {
+                ray = { p.x, p.y, p.z, vis.hitPos.x, vis.hitPos.y, vis.hitPos.z };
+                std::vector<float> dot = { vis.hitPos.x, vis.hitPos.y, vis.hitPos.z };
+                drawGeom(mvp, dot, GL_POINTS, vis.hoveredBtn >= 0 ? 0.2f : 1.0f, 1.0f, vis.hoveredBtn >= 0 ? 0.5f : 1.0f, 1.0f, 16.0f);
+            } else {
+                const auto& q = vis.aimPose.orientation;
+                const float fx = -2.0f * (q.x * q.z + q.w * q.y);
+                const float fy = -2.0f * (q.y * q.z - q.w * q.x);
+                const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+                ray = { p.x, p.y, p.z, p.x + fx * 2.0f, p.y + fy * 2.0f, p.z + fz * 2.0f };
+            }
+            drawGeom(mvp, ray, GL_LINES, vis.hoveredBtn >= 0 ? 0.2f : 0.45f, vis.hoveredBtn >= 0 ? 1.0f : 0.85f, 1.0f, 0.8f);
         }
     }
 
     void render(const float* mvp, float screenDist, float screenWidth, bool mode3d, float strength) {
-        renderHudBar(mvp, screenDist, screenWidth, mode3d, strength);
+        BtnRect btns[kNumButtons];
+        computeButtons(screenDist, screenWidth, btns);
+
+        // 1. Render 7 clickable 3D control buttons
+        for (int i = 0; i < kNumButtons; ++i) {
+            const bool hovered = (leftVis.hoveredBtn == i || rightVis.hoveredBtn == i);
+            float r = 0.16f, g = 0.20f, b = 0.28f;
+            if (i == 0) { r = gIsPlaying.load() ? 0.85f : 0.16f; g = gIsPlaying.load() ? 0.55f : 0.72f; b = 0.22f; }
+            else if (i == 3) { r = mode3d ? 0.20f : 0.28f; g = mode3d ? 0.50f : 0.30f; b = mode3d ? 0.95f : 0.34f; }
+            else if (i == 6) { r = 0.14f; g = 0.48f; b = 0.52f; }
+            if (hovered) { r = std::min(1.0f, r + 0.28f); g = std::min(1.0f, g + 0.28f); b = std::min(1.0f, b + 0.28f); }
+            drawRect(mvp, btns[i].x0, btns[i].y0, btns[i].x1, btns[i].y1, btns[i].z, r, g, b, 0.95f);
+            renderButtonIcon(mvp, i, btns[i]);
+        }
+
+        // 2. Thin depth strength indicator bar directly above the buttons
+        const float barY = btns[0].y1 + 0.03f;
+        const float barH = 0.025f;
+        const float x0 = btns[0].x0;
+        const float xMax = btns[kNumButtons - 1].x1;
+        drawRect(mvp, x0, barY, xMax, barY + barH, btns[0].z, 0.14f, 0.17f, 0.24f, 0.9f);
+        const float ratio = std::clamp(strength / 0.035f, 0.03f, 1.0f);
+        drawRect(mvp, x0, barY, x0 + (xMax - x0) * ratio, barY + barH, btns[0].z + 0.004f,
+                 mode3d ? 0.23f : 0.5f, mode3d ? 0.62f : 0.5f, mode3d ? 1.0f : 0.52f, 1.0f);
+
+        // 3. Render both visible 3D hands + aim rays + cursor dot
         if (!enabled) return;
         renderHand(mvp, leftVis);
         renderHand(mvp, rightVis);

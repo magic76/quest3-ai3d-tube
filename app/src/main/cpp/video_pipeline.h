@@ -9,7 +9,7 @@ jobject gSurface = nullptr; // global reference, protected by gSurfaceMutex
 jobject gBridge = nullptr;  // global reference, nativeStart -> joined nativeStop
 std::atomic<bool> gSamplingEnabled{false};
 std::atomic<uint64_t> gSamplingEpoch{0};
-std::atomic<bool> gCurvedScreen{true};
+std::atomic<bool> gCurvedScreen{false};
 
 bool clearJavaException(JNIEnv* env, const char* operation) {
     if (!env->ExceptionCheck()) return false;

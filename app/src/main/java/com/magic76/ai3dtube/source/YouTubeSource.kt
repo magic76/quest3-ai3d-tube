@@ -68,18 +68,30 @@ internal fun selectYouTubeStream(
     isLive: Boolean,
     mp4: List<MuxedVideo>,
     hlsUrl: String?,
+    videoOnly: List<MuxedVideo> = emptyList(),
+    audioUrl: String? = null,
 ): ResolvedStream {
+    val hls = hlsUrl?.takeIf { it.startsWith("https://") }
+    if (hls != null && isLive) {
+        return ResolvedStream(title, hls, true, width = 0, height = 0)
+    }
+    // Prefer crisp 1080p/720p adaptive video + separate audio (ExoPlayer MergingMediaSource)
+    if (!isLive && !audioUrl.isNullOrBlank() && audioUrl.startsWith("https://")) {
+        val bestVo = videoOnly.filter { it.height in 720..1080 && it.width > 0 && it.url.startsWith("https://") }
+            .maxByOrNull { it.height }
+        if (bestVo != null) {
+            return ResolvedStream(title, bestVo.url, false, bestVo.width, bestVo.height, audioStreamUrl = audioUrl)
+        }
+    }
     val best = mp4.filter { it.height in 1..1080 && it.width > 0 && it.url.startsWith("https://") }
         .maxByOrNull { it.height }
-    val hls = hlsUrl?.takeIf { it.startsWith("https://") }
-    if (hls != null && (isLive || best == null || best.height < 720)) {
-        // Adaptive manifest dimensions are unknown until ExoPlayer selects a rendition.
+    if (hls != null && (best == null || best.height < 720)) {
         return ResolvedStream(title, hls, isLive, width = 0, height = 0)
     }
     if (best != null && !isLive) {
         return ResolvedStream(title, best.url, false, best.width, best.height)
     }
-    throw IOException("No compatible public MP4/HLS stream with audio; separate tracks are not supported yet")
+    throw IOException("No compatible public MP4/HLS/DASH stream available")
 }
 
 class YouTubeSource : VideoSource {
@@ -98,7 +110,16 @@ class YouTubeSource : VideoSource {
             it.isUrl && !it.isVideoOnly && it.format == MediaFormat.MPEG_4 &&
                 it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
         }.map { MuxedVideo(it.content, it.width, it.height) }
-        selectYouTubeStream(info.name, live, mp4, info.hlsUrl)
+        val videoOnly = info.videoOnlyStreams.filter {
+            it.isUrl && (it.format == MediaFormat.MPEG_4 || it.format == MediaFormat.WEBM) &&
+                it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
+        }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> { it.format == MediaFormat.MPEG_4 }.thenByDescending { it.height })
+            .map { MuxedVideo(it.content, it.width, it.height) }
+        val bestAudio = info.audioStreams.filter {
+            it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.content.startsWith("https://")
+        }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { it.format == MediaFormat.M4A }.thenByDescending { it.averageBitrate })
+            .firstOrNull()?.content
+        selectYouTubeStream(info.name, live, mp4, info.hlsUrl, videoOnly, bestAudio)
     }
 }
 

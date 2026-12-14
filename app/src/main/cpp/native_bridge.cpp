@@ -32,10 +32,11 @@ jobject gActivity = nullptr;
 std::atomic<bool> gRunning{false};
 std::atomic<int> gVideoTexId{0};
 std::atomic<bool> gMode3d{true};
-std::atomic<float> gDepthStrength{0.025f};
+std::atomic<float> gDepthStrength{0.012f};
 std::atomic<float> gScreenDist{3.2f};
 std::atomic<float> gScreenWidth{3.6f};
 std::atomic<bool> gVideoFrameDirty{false};
+std::atomic<bool> gIsPlaying{true};
 
 std::mutex gDepthMutex;
 std::vector<uint8_t> gDepthStaging;
@@ -670,6 +671,11 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadDepthMap(
     gDepthStaging.resize(static_cast<size_t>(len));
     env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(gDepthStaging.data()));
     gDepthDirty = true;
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetPlayingState(JNIEnv*, jobject, jboolean playing) {
+    gIsPlaying.store(playing == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL

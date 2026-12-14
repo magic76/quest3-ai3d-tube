@@ -8,7 +8,10 @@ import android.view.Surface
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.magic76.ai3dtube.depth.VideoDepthPipeline
 import com.magic76.ai3dtube.source.VideoSourceRegistry
@@ -55,11 +58,17 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "OpenXR started=$xrStarted")
 
         NativeXrBridge.setGestureCallback { action ->
-            if (action == NativeXrBridge.GESTURE_PLAY_PAUSE) {
-                runOnUiThread {
-                    player?.let { p ->
+            runOnUiThread {
+                val p = player ?: return@runOnUiThread
+                when (action) {
+                    NativeXrBridge.GESTURE_PLAY_PAUSE -> {
                         if (p.isPlaying) p.pause() else p.play()
-                        state = state.copy(isPlaying = p.isPlaying)
+                    }
+                    NativeXrBridge.GESTURE_REWIND_10S -> {
+                        p.seekTo((p.currentPosition - 10_000L).coerceAtLeast(0L))
+                    }
+                    NativeXrBridge.GESTURE_FORWARD_10S -> {
+                        p.seekTo(p.currentPosition + 10_000L)
                     }
                 }
             }
@@ -105,6 +114,12 @@ class MainActivity : AppCompatActivity() {
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
                 playWhenReady = true
+                addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        state = state.copy(isPlaying = isPlaying)
+                        NativeXrBridge.nativeSetPlayingState(isPlaying)
+                    }
+                })
             }
         player = exo
 
@@ -219,13 +234,21 @@ class MainActivity : AppCompatActivity() {
                 state = state.copy(currentUrl = inputUrl)
                 startDepthPipeline()
                 player?.apply {
-                    setMediaItem(MediaItem.fromUri(resolved.streamUrl))
+                    val audioUrl = resolved.audioStreamUrl
+                    if (!audioUrl.isNullOrBlank()) {
+                        val factory = DefaultMediaSourceFactory(DefaultHttpDataSource.Factory())
+                        val videoSrc = factory.createMediaSource(MediaItem.fromUri(resolved.streamUrl))
+                        val audioSrc = factory.createMediaSource(MediaItem.fromUri(audioUrl))
+                        setMediaSource(MergingMediaSource(videoSrc, audioSrc))
+                    } else {
+                        setMediaItem(MediaItem.fromUri(resolved.streamUrl))
+                    }
                     prepare()
                     play()
                 }
                 NativeXrBridge.nativeSet3dParams(state.mode3d, state.depthStrength)
                 NativeXrBridge.nativeSetScreenGeometry(state.screenDistanceMeters, state.screenWidthMeters)
-                Log.i(TAG, "Playing resolved stream: ${resolved.title} (live=${resolved.isLive})")
+                Log.i(TAG, "Playing resolved stream: ${resolved.title} (${resolved.width}x${resolved.height}, mergedAudio=${resolved.audioStreamUrl != null})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to resolve/play URL ($inputUrl): ${e.message}")
             }

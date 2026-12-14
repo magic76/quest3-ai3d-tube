@@ -27,7 +27,8 @@ uniform float uDepthStrength;
 uniform int uMode3d;
 
 float depthAt(vec2 p) {
-    return texture(uDepthTex, clamp(p, 0.0, 1.0)).r;
+    // DepthEma uploads GL bottom-left origin (row 0 = bottom), while vUv.y=0 is top!
+    return texture(uDepthTex, vec2(clamp(p.x, 0.0, 1.0), 1.0 - clamp(p.y, 0.0, 1.0))).r;
 }
 float smoothDepth(vec2 p) {
     vec2 px = 1.0 / vec2(textureSize(uDepthTex, 0));

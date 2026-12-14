@@ -11,6 +11,7 @@ data class ResolvedStream(
     val isLive: Boolean = false,
     val width: Int = 1920,
     val height: Int = 1080,
+    val audioStreamUrl: String? = null,
 )
 
 interface VideoSource {

@@ -63,6 +63,10 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
+    // Public YouTube stream extraction; GPL-3.0-or-later dependency.
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
+    testImplementation("junit:junit:4.13.2")
+
     // Media3 ExoPlayer for hardware video decoding (H.264 / VP9 / AV1)
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")

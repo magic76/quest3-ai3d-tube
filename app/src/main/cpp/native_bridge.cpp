@@ -562,7 +562,9 @@ void runOpenXrLoop() {
                 glBindTexture(GL_TEXTURE_2D, depthTex);
                 glUniform1i(locDepth, 1);
 
+                glBindVertexArray(vao);
                 if (video.ready) glDrawArrays(GL_TRIANGLE_STRIP, 0, cinema::kVertexCount);
+                hands.render(mvp.m, gScreenDist.load(), gScreenWidth.load(), gMode3d.load(), strength);
                 glFlush();
 
                 XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};

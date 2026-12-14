@@ -54,7 +54,7 @@ small{color:#adb9cb}#message{min-height:1.5em;white-space:pre-wrap} [hidden]{dis
 <script>
 'use strict';
 const el = id => document.getElementById(id);
-let token = '', state = null, busy = false, refreshing = false;
+let token = '', state = null, busy = false, refreshing = false, searching = false;
 try { token = sessionStorage.getItem('questRemoteSession') || ''; } catch (_) {}
 function remember(value) {
   token = value;
@@ -88,7 +88,7 @@ function setSlider(id, value, label) {
 function render(s) {
   state = s;
   el('currentUrl').textContent = s.url;
-  el('query').disabled = el('searchButton').disabled = !s.canSearch;
+  el('query').disabled = !s.canSearch; el('searchButton').disabled = searching || !s.canSearch;
   el('togglePlay').disabled = !s.canPlayPause;
   el('togglePlay').textContent = s.isPlaying ? '暫停' : '播放';
   el('toggle3d').textContent = s.mode3d ? '3D 已開啟 · 切換 2D' : '2D 已開啟 · 切換 3D';
@@ -129,14 +129,17 @@ el('pairForm').addEventListener('submit', async e => {
     remember(result.token); message(''); await refresh();
   } catch (e) { message(e.message); }
 });
-el('disconnect').onclick = () => { remember(''); state = null; el('results').replaceChildren(); message('在 Quest 上重新產生配對碼即可再次連線。'); };
+el('disconnect').onclick = async () => {
+  try { await api('/unpair', 'POST'); remember(''); state = null; el('results').replaceChildren(); message('在 Quest 上重新產生配對碼即可再次連線。'); }
+  catch (e) { message(e.message); }
+};
 function play(url) { return command('/play' + params({url}), '已送出播放請求，等待 Quest 解析影片。'); }
 el('urlForm').onsubmit = e => { e.preventDefault(); play(el('videoUrl').value.trim()); };
 el('searchForm').onsubmit = async e => {
   e.preventDefault();
   const q = el('query').value.trim();
   if (!q || el('searchButton').disabled) return;
-  el('searchButton').disabled = true;
+  searching = true; el('searchButton').disabled = true;
   el('results').replaceChildren(); message('搜尋中…');
   const session = token;
   try {
@@ -153,7 +156,7 @@ el('searchForm').onsubmit = async e => {
     }
     message(data.results.length ? '' : '找不到影片');
   } catch (e) { message(e.message); }
-  finally { el('searchButton').disabled = !state?.canSearch; }
+  finally { searching = false; el('searchButton').disabled = !state?.canSearch; }
 };
 el('togglePlay').onclick = () => command('/play-pause');
 el('toggle3d').onclick = () => { if (state) command('/3d' + params({enabled:state.mode3d ? 0 : 1})); };

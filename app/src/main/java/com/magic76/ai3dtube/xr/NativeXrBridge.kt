@@ -1,10 +1,10 @@
 package com.magic76.ai3dtube.xr
 
 import android.app.Activity
+import android.graphics.SurfaceTexture
+import android.util.Log
 
-/**
- * JNI bridge for Module 3 (Workstream C: Native OpenXR Stereo Cinema Renderer).
- */
+/** JNI bridge. EGL and SurfaceTexture operations belong to the native XR thread. */
 object NativeXrBridge {
     init {
         System.loadLibrary("ai3dtube_xr")
@@ -17,4 +17,63 @@ object NativeXrBridge {
     external fun nativeSet3dParams(enabled: Boolean, strength: Float)
     external fun nativeSetScreenGeometry(distanceMeters: Float, widthMeters: Float)
     external fun nativeNotifyVideoFrameAvailable()
+
+    /**
+     * Requests registration and returns the EGL-owned texture once ready (poll on
+     * the main thread with delay). Do NOT create a second SurfaceTexture from its
+     * GL name or call updateTexImage/release on the returned object.
+     * Set a frame listener calling nativeNotifyVideoFrameAvailable(), wrap it in
+     * a Surface and attach that Surface to the player. Clear the player surface,
+     * remove the listener and release the Surface before nativeReleaseVideoSurfaceTexture().
+     */
+    external fun nativeRegisterVideoSurfaceTexture(): SurfaceTexture?
+    /** Invalidates registration; EGL thread releases the texture. Call before nativeStop. */
+    external fun nativeReleaseVideoSurfaceTexture()
+    external fun nativeSetCurvedScreen(enabled: Boolean)
+    external fun nativeGetMode3d(): Boolean
+    external fun nativeGetDepthStrength(): Float
+    private external fun nativeSetFrameSamplingEnabled(enabled: Boolean): Long
+
+    const val FRAME_WIDTH = 256
+    const val FRAME_HEIGHT = 256
+    const val FRAME_STRIDE = FRAME_WIDTH * 4
+
+    /**
+     * RGBA8888, 256×256, top-left origin, rows left-to-right/top-to-bottom,
+     * stride 1024 bytes, no padding, alpha 255. Timestamp is SurfaceTexture's
+     * producer timestamp in ns (not wall clock). Array is owned by the receiver
+     * and may be retained. At most 25 samples/s; no backlog.
+     */
+    fun interface FrameCallback {
+        fun onFrame(rgba: ByteArray, timestampNs: Long)
+    }
+
+    private class Registration(val callback: FrameCallback, val epoch: Long)
+    @Volatile private var registration: Registration? = null
+
+    /**
+     * Optional: runs serially on a native background worker, never the EGL
+     * thread. Slow consumers drop frames, not XR submissions. Unregister with
+     * null before stopping; nativeStop joins the worker before returning.
+     * A callback already executing may finish after unregister. Do not call
+     * nativeStop from inside the callback, and coordinate engine cleanup.
+     */
+    @Synchronized
+    fun setFrameCallback(callback: FrameCallback?) {
+        registration = null
+        val epoch = nativeSetFrameSamplingEnabled(callback != null)
+        registration = callback?.let { Registration(it, epoch) }
+    }
+
+    @Suppress("unused")
+    private fun onNativeVideoFrame(rgba: ByteArray, timestampNs: Long, epoch: Long) {
+        val target = registration ?: return
+        if (target.epoch != epoch) return
+        try {
+            target.callback.onFrame(rgba, timestampNs)
+        } catch (e: Exception) {
+            Log.e("AI3DTubeXR", "Frame consumer failed", e)
+        }
+    }
+
 }

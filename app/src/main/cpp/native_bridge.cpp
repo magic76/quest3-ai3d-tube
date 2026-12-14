@@ -8,6 +8,10 @@
 #include <openxr/openxr_platform.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -15,6 +19,7 @@
 #include <vector>
 
 #include "shaders.h"
+#include "cinema_controls.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AI3DTubeXR", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AI3DTubeXR", __VA_ARGS__)
@@ -39,6 +44,7 @@ int gDepthH = 256;
 bool gDepthDirty = false;
 
 std::thread gXrThread;
+std::mutex gLifecycleMutex;
 
 struct Mat4 {
     float m[16];
@@ -112,6 +118,80 @@ GLuint compileShader(GLenum type, const char* src) {
     return s;
 }
 
+#include "video_pipeline.h"
+
+struct CinemaActions {
+    XrActionSet set = XR_NULL_HANDLE;
+    XrAction toggle = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
+    bool enabled = false, wasDown = false, wasActive = false;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+    void init(XrInstance instance, XrSession session) {
+        XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+        std::strcpy(si.actionSetName, "cinema");
+        std::strcpy(si.localizedActionSetName, "Cinema");
+        if (XR_FAILED(xrCreateActionSet(instance, &si, &set))) return;
+        XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+        std::strcpy(ai.actionName, "toggle_3d");
+        std::strcpy(ai.localizedActionName, "Toggle 3D");
+        if (XR_FAILED(xrCreateAction(set, &ai, &toggle))) return;
+        ai = {XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+        std::strcpy(ai.actionName, "depth_axis");
+        std::strcpy(ai.localizedActionName, "Depth strength");
+        if (XR_FAILED(xrCreateAction(set, &ai, &stick))) return;
+        XrPath profile, a, y;
+        if (XR_FAILED(xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/a/click", &a)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/thumbstick/y", &y))) return;
+        XrActionSuggestedBinding bindings[] = {{toggle, a}, {stick, y}};
+        XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        sb.interactionProfile = profile;
+        sb.countSuggestedBindings = 2;
+        sb.suggestedBindings = bindings;
+        if (XR_FAILED(xrSuggestInteractionProfileBindings(instance, &sb))) return;
+        XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        attach.countActionSets = 1;
+        attach.actionSets = &set;
+        enabled = XR_SUCCEEDED(xrAttachSessionActionSets(session, &attach));
+        if (!enabled) LOGE("Cinema controller bindings unavailable");
+    }
+
+    void tick(XrSession session, bool focused) {
+        auto now = std::chrono::steady_clock::now();
+        float dt = std::min(0.05f, std::chrono::duration<float>(now - last).count());
+        last = now;
+        if (!enabled || !focused) { wasActive = false; return; }
+        XrActiveActionSet active{set, XR_NULL_PATH};
+        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+        sync.countActiveActionSets = 1;
+        sync.activeActionSets = &active;
+        if (xrSyncActions(session, &sync) != XR_SUCCESS) { wasActive = false; return; }
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = toggle;
+        XrActionStateBoolean a{XR_TYPE_ACTION_STATE_BOOLEAN};
+        if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &get, &a)) && a.isActive) {
+            bool down = a.currentState == XR_TRUE;
+            if (wasActive && down && !wasDown) {
+                bool previous = gMode3d.load();
+                while (!gMode3d.compare_exchange_weak(previous, !previous)) {}
+            }
+            wasDown = down;
+            wasActive = true;
+        } else wasActive = false;
+        get.action = stick;
+        XrActionStateFloat y{XR_TYPE_ACTION_STATE_FLOAT};
+        if (XR_SUCCEEDED(xrGetActionStateFloat(session, &get, &y)) && y.isActive) {
+            float delta = cinema::stickRate(y.currentState) * dt;
+            if (delta != 0.0f) {
+                float previous = gDepthStrength.load();
+                while (!gDepthStrength.compare_exchange_weak(previous, cinema::strength(previous + delta))) {}
+            }
+        }
+    }
+};
+
 void runOpenXrLoop() {
     JNIEnv* env = nullptr;
     if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
@@ -121,7 +201,10 @@ void runOpenXrLoop() {
 
     // 1. Initialize EGL context for OpenXR OpenGL ES
     EGLDisplay eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    eglInitialize(eglDisplay, nullptr, nullptr);
+    if (eglDisplay == EGL_NO_DISPLAY || !eglInitialize(eglDisplay, nullptr, nullptr)) {
+        LOGE("EGL initialization failed"); gVm->DetachCurrentThread(); return;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
     const EGLint cfgAttribs[] = {
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
@@ -130,13 +213,25 @@ void runOpenXrLoop() {
     };
     EGLConfig eglConfig = nullptr;
     EGLint numCfg = 0;
-    eglChooseConfig(eglDisplay, cfgAttribs, &eglConfig, 1, &numCfg);
+    if (!eglChooseConfig(eglDisplay, cfgAttribs, &eglConfig, 1, &numCfg) || numCfg == 0) {
+        LOGE("No GLES3 EGL config"); eglTerminate(eglDisplay); gVm->DetachCurrentThread(); return;
+    }
 
     const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     EGLContext eglContext = eglCreateContext(eglDisplay, eglConfig, EGL_NO_CONTEXT, ctxAttribs);
     const EGLint pbAttribs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
     EGLSurface eglSurface = eglCreatePbufferSurface(eglDisplay, eglConfig, pbAttribs);
-    eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+    auto closeEgl = [&] {
+        eglMakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (eglSurface != EGL_NO_SURFACE) eglDestroySurface(eglDisplay, eglSurface);
+        if (eglContext != EGL_NO_CONTEXT) eglDestroyContext(eglDisplay, eglContext);
+        eglTerminate(eglDisplay);
+    };
+    if (eglContext == EGL_NO_CONTEXT || eglSurface == EGL_NO_SURFACE ||
+        !eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+        LOGE("Unable to make XR EGL context current");
+        closeEgl(); gVm->DetachCurrentThread(); return;
+    }
 
     // 2. Create GL_TEXTURE_EXTERNAL_OES for ExoPlayer + R8 depth texture
     GLuint videoTex = 0, depthTex = 0;
@@ -146,7 +241,6 @@ void runOpenXrLoop() {
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gVideoTexId.store(static_cast<int>(videoTex));
 
     glGenTextures(1, &depthTex);
     glBindTexture(GL_TEXTURE_2D, depthTex);
@@ -164,6 +258,14 @@ void runOpenXrLoop() {
     glLinkProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        LOGE("Cinema shader link failed: %s", log);
+        closeEgl(); gVm->DetachCurrentThread(); return;
+    }
 
     GLint locMvp = glGetUniformLocation(prog, "uMvp");
     GLint locVideo = glGetUniformLocation(prog, "uVideoTex");
@@ -171,6 +273,7 @@ void runOpenXrLoop() {
     GLint locEye = glGetUniformLocation(prog, "uEyeSign");
     GLint locStrength = glGetUniformLocation(prog, "uDepthStrength");
     GLint locMode3d = glGetUniformLocation(prog, "uMode3d");
+    GLint locTransform = glGetUniformLocation(prog, "uVideoTransform");
 
     // 4. Initialize Khronos OpenXR Loader
     PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR = nullptr;
@@ -183,19 +286,24 @@ void runOpenXrLoop() {
         xrInitializeLoaderKHR(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
     }
 
-    const char* exts[] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME };
+    const char* exts[] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+    XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+    androidInfo.applicationVM = gVm;
+    androidInfo.applicationActivity = gActivity;
     XrInstanceCreateInfo instInfo{XR_TYPE_INSTANCE_CREATE_INFO};
+    instInfo.next = &androidInfo;
     std::strcpy(instInfo.applicationInfo.applicationName, "AI3DTube");
     instInfo.applicationInfo.applicationVersion = 1;
     std::strcpy(instInfo.applicationInfo.engineName, "AI3DTubeXR");
     instInfo.applicationInfo.engineVersion = 1;
     instInfo.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    instInfo.enabledExtensionCount = 1;
+    instInfo.enabledExtensionCount = 2;
     instInfo.enabledExtensionNames = exts;
 
     XrInstance instance = XR_NULL_HANDLE;
     if (XR_FAILED(xrCreateInstance(&instInfo, &instance))) {
         LOGE("xrCreateInstance failed (likely running on non-VR device)");
+        closeEgl();
         gVm->DetachCurrentThread();
         return;
     }
@@ -206,6 +314,7 @@ void runOpenXrLoop() {
     if (XR_FAILED(xrGetSystem(instance, &sysInfo, &systemId))) {
         LOGE("xrGetSystem failed");
         xrDestroyInstance(instance);
+        closeEgl();
         gVm->DetachCurrentThread();
         return;
     }
@@ -214,7 +323,10 @@ void runOpenXrLoop() {
     xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR",
                           reinterpret_cast<PFN_xrVoidFunction*>(&getReqs));
     XrGraphicsRequirementsOpenGLESKHR reqs{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
-    if (getReqs) getReqs(instance, systemId, &reqs);
+    if (!getReqs || XR_FAILED(getReqs(instance, systemId, &reqs))) {
+        LOGE("OpenXR GLES requirements unavailable");
+        xrDestroyInstance(instance); closeEgl(); gVm->DetachCurrentThread(); return;
+    }
 
     XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR};
     binding.display = eglDisplay;
@@ -228,6 +340,7 @@ void runOpenXrLoop() {
     if (XR_FAILED(xrCreateSession(instance, &sessInfo, &session))) {
         LOGE("xrCreateSession failed");
         xrDestroyInstance(instance);
+        closeEgl();
         gVm->DetachCurrentThread();
         return;
     }
@@ -236,32 +349,64 @@ void runOpenXrLoop() {
     spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     spaceInfo.poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}};
     XrSpace appSpace = XR_NULL_HANDLE;
-    xrCreateReferenceSpace(session, &spaceInfo, &appSpace);
+    if (XR_FAILED(xrCreateReferenceSpace(session, &spaceInfo, &appSpace))) {
+        LOGE("Unable to create cinema reference space");
+        xrDestroySession(session); xrDestroyInstance(instance); closeEgl(); gVm->DetachCurrentThread(); return;
+    }
+    auto closeSession = [&] {
+        xrDestroySpace(appSpace);
+        xrDestroySession(session);
+        xrDestroyInstance(instance);
+        closeEgl();
+        gVm->DetachCurrentThread();
+    };
+    uint32_t formatCount = 0;
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session, 0, &formatCount, nullptr)) || !formatCount) {
+        closeSession(); return;
+    }
+    std::vector<int64_t> formats(formatCount);
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session, formatCount, &formatCount, formats.data()))) {
+        closeSession(); return;
+    }
+    int64_t format = GL_SRGB8_ALPHA8;
+    if (std::find(formats.begin(), formats.end(), format) == formats.end()) format = GL_RGBA8;
+    if (std::find(formats.begin(), formats.end(), format) == formats.end()) {
+        LOGE("No compatible RGBA swapchain format"); closeSession(); return;
+    }
 
     uint32_t viewCount = 0;
-    xrEnumerateViewConfigurationViews(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr);
+    if (XR_FAILED(xrEnumerateViewConfigurationViews(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr)) || viewCount != 2) {
+        LOGE("Stereo view configuration unavailable"); closeSession(); return;
+    }
     std::vector<XrViewConfigurationView> viewConfigs(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
-    xrEnumerateViewConfigurationViews(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, viewCount, &viewCount, viewConfigs.data());
+    if (XR_FAILED(xrEnumerateViewConfigurationViews(instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, viewCount, &viewCount, viewConfigs.data())) || viewCount != 2) {
+        closeSession(); return;
+    }
 
     std::vector<XrSwapchain> swapchains(viewCount);
     std::vector<std::vector<XrSwapchainImageOpenGLESKHR>> swapImages(viewCount);
+    auto failSwapchains = [&] {
+        LOGE("Cinema swapchain setup failed");
+        for (auto sc : swapchains) if (sc != XR_NULL_HANDLE) xrDestroySwapchain(sc);
+        closeSession();
+    };
     for (uint32_t i = 0; i < viewCount; ++i) {
         XrSwapchainCreateInfo scInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         scInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        scInfo.format = GL_SRGB8_ALPHA8;
+        scInfo.format = format;
         scInfo.sampleCount = 1;
         scInfo.width = viewConfigs[i].recommendedImageRectWidth;
         scInfo.height = viewConfigs[i].recommendedImageRectHeight;
         scInfo.faceCount = 1;
         scInfo.arraySize = 1;
         scInfo.mipCount = 1;
-        xrCreateSwapchain(session, &scInfo, &swapchains[i]);
+        if (XR_FAILED(xrCreateSwapchain(session, &scInfo, &swapchains[i]))) { failSwapchains(); return; }
 
         uint32_t imgCount = 0;
-        xrEnumerateSwapchainImages(swapchains[i], 0, &imgCount, nullptr);
+        if (XR_FAILED(xrEnumerateSwapchainImages(swapchains[i], 0, &imgCount, nullptr)) || !imgCount) { failSwapchains(); return; }
         swapImages[i].resize(imgCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        xrEnumerateSwapchainImages(swapchains[i], imgCount, &imgCount,
-                                   reinterpret_cast<XrSwapchainImageBaseHeader*>(swapImages[i].data()));
+        if (XR_FAILED(xrEnumerateSwapchainImages(swapchains[i], imgCount, &imgCount,
+                                   reinterpret_cast<XrSwapchainImageBaseHeader*>(swapImages[i].data())))) { failSwapchains(); return; }
     }
 
     GLuint fbo = 0, vao = 0, vbo = 0;
@@ -269,7 +414,15 @@ void runOpenXrLoop() {
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
 
+    VideoSurface video(env, videoTex);
+    FrameSampler sampler;
+    sampler.init(env);
+    CinemaActions actions;
+    actions.init(instance, session);
+    gVideoTexId.store(static_cast<int>(videoTex));
+    bool depthReady = false;
     bool sessionRunning = false;
+    bool focused = false;
     LOGI("OpenXR Stereo Cinema loop started (%u views)", viewCount);
 
     while (gRunning.load()) {
@@ -277,11 +430,11 @@ void runOpenXrLoop() {
         while (xrPollEvent(instance, &ev) == XR_SUCCESS) {
             if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 auto* st = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
+                focused = st->state == XR_SESSION_STATE_FOCUSED;
                 if (st->state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                     bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                    xrBeginSession(session, &bi);
-                    sessionRunning = true;
+                    sessionRunning = XR_SUCCEEDED(xrBeginSession(session, &bi));
                 } else if (st->state == XR_SESSION_STATE_STOPPING) {
                     xrEndSession(session);
                     sessionRunning = false;
@@ -292,19 +445,23 @@ void runOpenXrLoop() {
             ev = {XR_TYPE_EVENT_DATA_BUFFER};
         }
 
+        if (!gRunning.load()) break;
         if (!sessionRunning) {
+            video.tick();
+            actions.tick(session, false);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
 
         // Upload latest AI depth map if available
         {
-            std::lock_guard<std::mutex> lk(gDepthMutex);
-            if (gDepthDirty && !gDepthStaging.empty()) {
+            std::unique_lock<std::mutex> lk(gDepthMutex, std::try_to_lock);
+            if (lk && gDepthDirty && !gDepthStaging.empty()) {
                 glBindTexture(GL_TEXTURE_2D, depthTex);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, gDepthW, gDepthH, 0, GL_RED, GL_UNSIGNED_BYTE, gDepthStaging.data());
                 gDepthDirty = false;
+                depthReady = true;
             }
         }
 
@@ -313,7 +470,10 @@ void runOpenXrLoop() {
         if (XR_FAILED(xrWaitFrame(session, &waitInfo, &frameState))) continue;
 
         XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
-        xrBeginFrame(session, &beginInfo);
+        if (XR_FAILED(xrBeginFrame(session, &beginInfo))) continue;
+        actions.tick(session, focused);
+        const bool newFrame = video.tick();
+        sampler.tick(video, newFrame);
 
         std::vector<XrCompositionLayerProjectionView> projViews(viewCount, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         std::vector<XrView> views(viewCount, {XR_TYPE_VIEW});
@@ -323,34 +483,31 @@ void runOpenXrLoop() {
         locateInfo.displayTime = frameState.predictedDisplayTime;
         locateInfo.space = appSpace;
         uint32_t outCount = 0;
-        xrLocateViews(session, &locateInfo, &viewState, viewCount, &outCount, views.data());
+        const XrResult located = xrLocateViews(session, &locateInfo, &viewState, viewCount, &outCount, views.data());
+        bool render = frameState.shouldRender && XR_SUCCEEDED(located) && outCount == viewCount && viewCount > 0 &&
+            (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
+            (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
 
-        // Cinema quad geometry (16:9 centered at z = -gScreenDist)
-        const float halfW = gScreenWidth.load() * 0.5f;
-        const float halfH = halfW * (9.0f / 16.0f);
-        const float z = -gScreenDist.load();
-        const float quadVerts[] = {
-            -halfW, -halfH, z, 0.0f, 1.0f,
-             halfW, -halfH, z, 1.0f, 1.0f,
-            -halfW,  halfH, z, 0.0f, 0.0f,
-             halfW,  halfH, z, 1.0f, 0.0f,
-        };
+        // One geometry/control snapshot for both eyes.
+        const auto verts = cinema::mesh(gScreenDist.load(), gScreenWidth.load(), gCurvedScreen.load());
+        const float strength = gDepthStrength.load();
+        const bool mode3d = depthReady && gMode3d.load();
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(quadVerts), quadVerts, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts.data(), GL_DYNAMIC_DRAW);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
 
-        if (frameState.shouldRender) {
+        if (render) {
             for (uint32_t i = 0; i < viewCount; ++i) {
                 uint32_t imgIdx = 0;
                 XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-                xrAcquireSwapchainImage(swapchains[i], &acq, &imgIdx);
+                if (XR_FAILED(xrAcquireSwapchainImage(swapchains[i], &acq, &imgIdx))) { render = false; break; }
                 XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
                 wi.timeout = XR_INFINITE_DURATION;
-                xrWaitSwapchainImage(swapchains[i], &wi);
+                if (XR_FAILED(xrWaitSwapchainImage(swapchains[i], &wi))) { render = false; break; }
 
                 const int w = static_cast<int>(viewConfigs[i].recommendedImageRectWidth);
                 const int h = static_cast<int>(viewConfigs[i].recommendedImageRectHeight);
@@ -367,8 +524,9 @@ void runOpenXrLoop() {
                 glUseProgram(prog);
                 glUniformMatrix4fv(locMvp, 1, GL_FALSE, mvp.m);
                 glUniform1f(locEye, i == 0 ? -1.0f : 1.0f);
-                glUniform1f(locStrength, gDepthStrength.load());
-                glUniform1i(locMode3d, gMode3d.load() ? 1 : 0);
+                glUniform1f(locStrength, strength);
+                glUniform1i(locMode3d, mode3d ? 1 : 0);
+                glUniformMatrix4fv(locTransform, 1, GL_FALSE, video.transform);
 
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTex);
@@ -378,10 +536,11 @@ void runOpenXrLoop() {
                 glBindTexture(GL_TEXTURE_2D, depthTex);
                 glUniform1i(locDepth, 1);
 
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if (video.ready) glDrawArrays(GL_TRIANGLE_STRIP, 0, cinema::kVertexCount);
+                glFlush();
 
                 XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-                xrReleaseSwapchainImage(swapchains[i], &rel);
+                if (XR_FAILED(xrReleaseSwapchainImage(swapchains[i], &rel))) { render = false; break; }
 
                 projViews[i].pose = views[i].pose;
                 projViews[i].fov = views[i].fov;
@@ -401,14 +560,18 @@ void runOpenXrLoop() {
         XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
         endInfo.displayTime = frameState.predictedDisplayTime;
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = frameState.shouldRender ? 1 : 0;
-        endInfo.layers = layers;
+        endInfo.layerCount = render ? 1 : 0;
+        endInfo.layers = render ? layers : nullptr;
         xrEndFrame(session, &endInfo);
     }
 
+    gVideoTexId.store(0);
+    sampler.close();
+    video.close();
     for (auto sc : swapchains) xrDestroySwapchain(sc);
     xrDestroySpace(appSpace);
     xrDestroySession(session);
+    if (actions.set != XR_NULL_HANDLE) xrDestroyActionSet(actions.set);
     xrDestroyInstance(instance);
     glDeleteFramebuffers(1, &fbo);
     glDeleteVertexArrays(1, &vao);
@@ -416,9 +579,7 @@ void runOpenXrLoop() {
     glDeleteProgram(prog);
     glDeleteTextures(1, &videoTex);
     glDeleteTextures(1, &depthTex);
-    eglDestroySurface(eglDisplay, eglSurface);
-    eglDestroyContext(eglDisplay, eglContext);
-    eglTerminate(eglDisplay);
+    closeEgl();
     gVm->DetachCurrentThread();
 }
 
@@ -432,18 +593,30 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeStart(JNIEnv* env, jobject, jobject activity) {
-    if (gRunning.exchange(true)) return JNI_TRUE;
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeStart(JNIEnv* env, jobject bridge, jobject activity) {
+    std::lock_guard<std::mutex> lifecycle(gLifecycleMutex);
+    if (gRunning.load()) return JNI_TRUE;
+    if (gXrThread.joinable()) gXrThread.join();
     if (gActivity) env->DeleteGlobalRef(gActivity);
+    if (gBridge) env->DeleteGlobalRef(gBridge);
     gActivity = env->NewGlobalRef(activity);
-    gXrThread = std::thread(runOpenXrLoop);
+    gBridge = env->NewGlobalRef(bridge);
+    gVideoFrameDirty.store(false);
+    gRunning.store(true);
+    gXrThread = std::thread([] { runOpenXrLoop(); gVideoTexId.store(0); gRunning.store(false); });
     return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeStop(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lifecycle(gLifecycleMutex);
+    gSamplingEnabled.store(false);
+    ++gSamplingEpoch;
     gRunning.store(false);
     if (gXrThread.joinable()) gXrThread.join();
+    if (gBridge) { env->DeleteGlobalRef(gBridge); gBridge = nullptr; }
+    { std::lock_guard<std::mutex> lock(gSurfaceMutex); gSurfaceRequested = false; ++gSurfaceGeneration; }
+    { std::lock_guard<std::mutex> lock(gDepthMutex); gDepthStaging.clear(); gDepthDirty = false; }
     if (gActivity) {
         env->DeleteGlobalRef(gActivity);
         gActivity = nullptr;
@@ -459,7 +632,9 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetVideoTextureId(JNIEnv*, job
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadDepthMap(
     JNIEnv* env, jobject, jint width, jint height, jbyteArray data) {
+    if (!data || width <= 0 || height <= 0 || width > 4096 || height > 4096) return;
     jsize len = env->GetArrayLength(data);
+    if (static_cast<int64_t>(width) * height != len) return;
     std::lock_guard<std::mutex> lk(gDepthMutex);
     gDepthW = width;
     gDepthH = height;
@@ -472,19 +647,56 @@ JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSet3dParams(
     JNIEnv*, jobject, jboolean enabled, jfloat strength) {
     gMode3d.store(enabled == JNI_TRUE);
-    gDepthStrength.store(strength);
+    gDepthStrength.store(cinema::strength(strength));
 }
 
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetScreenGeometry(
     JNIEnv*, jobject, jfloat distanceMeters, jfloat widthMeters) {
-    gScreenDist.store(distanceMeters);
-    gScreenWidth.store(widthMeters);
+    if (std::isfinite(distanceMeters)) gScreenDist.store(std::clamp(distanceMeters, 1.0f, 15.0f));
+    if (std::isfinite(widthMeters)) gScreenWidth.store(std::clamp(widthMeters, 0.5f, 10.0f));
 }
 
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeNotifyVideoFrameAvailable(JNIEnv*, jobject) {
     gVideoFrameDirty.store(true);
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeRegisterVideoSurfaceTexture(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lock(gSurfaceMutex);
+    if (!gRunning.load()) return nullptr;
+    gSurfaceRequested = true;
+    if (gSurface && gPublishedGeneration == gSurfaceGeneration)
+        return env->NewLocalRef(gSurface);
+    return nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeReleaseVideoSurfaceTexture(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gSurfaceMutex);
+    gSurfaceRequested = false;
+    ++gSurfaceGeneration;
+    gVideoFrameDirty.store(false);
+}
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetCurvedScreen(JNIEnv*, jobject, jboolean enabled) {
+    gCurvedScreen.store(enabled == JNI_TRUE);
+}
+JNIEXPORT jboolean JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetMode3d(JNIEnv*, jobject) {
+    return gMode3d.load() ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jfloat JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetDepthStrength(JNIEnv*, jobject) {
+    return gDepthStrength.load();
+}
+JNIEXPORT jlong JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetFrameSamplingEnabled(JNIEnv*, jobject, jboolean enabled) {
+    gSamplingEnabled.store(false);
+    const auto epoch = ++gSamplingEpoch;
+    gSamplingEnabled.store(enabled == JNI_TRUE);
+    return static_cast<jlong>(epoch);
 }
 
 } // extern "C"

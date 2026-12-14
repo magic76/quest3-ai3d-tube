@@ -19,8 +19,7 @@ interface VideoSource {
 }
 
 /**
- * Stage 1 baseline source: passes direct MP4/HLS/DASH URLs straight to ExoPlayer.
- * Workstream A should add YouTubeSource (e.g. NewPipeExtractor) ahead of this fallback.
+ * Fallback source: passes direct MP4/HLS/DASH URLs straight to ExoPlayer.
  */
 class DirectUrlSource : VideoSource {
     override fun supports(inputUrl: String): Boolean =
@@ -36,7 +35,7 @@ class DirectUrlSource : VideoSource {
 }
 
 class VideoSourceRegistry(
-    private val sources: List<VideoSource> = listOf(DirectUrlSource()),
+    private val sources: List<VideoSource> = listOf(YouTubeSource(), DirectUrlSource()),
 ) {
     suspend fun resolve(inputUrl: String): ResolvedStream {
         val handler = sources.firstOrNull { it.supports(inputUrl) }

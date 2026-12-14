@@ -58,9 +58,13 @@ class VideoDepthPipeline(
             val ema = DepthEma(256, 256)
             while (!closed) {
                 val rgba = mailbox.take() ?: break
-                rgbaToArgb(rgba, argb)
-                image.setPixels(argb, 0, 256, 0, 0, 256, 256)
-                val depth = active.estimate(image)
+                val depth = if (active is TfliteDepthEngine) {
+                    active.estimateRgba(rgba)
+                } else {
+                    rgbaToArgb(rgba, argb)
+                    image.setPixels(argb, 0, 256, 0, 0, 256, 256)
+                    active.estimate(image)
+                }
                 check(active.isModelLoaded()) { "Depth inference lost its model" }
                 check(depth.width == 256 && depth.height == 256)
                 if (resetRequested) {

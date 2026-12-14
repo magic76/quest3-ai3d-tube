@@ -160,6 +160,9 @@ struct FrameSampler {
     void dispatchLoop() {
         JNIEnv* env = nullptr;
         if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        // Reuse ONE persistent jbyteArray across frames to eliminate 7MB/s GC churn
+        jbyteArray reusableBytes = env->NewByteArray(kBytes);
+        clearJavaException(env, "reusable sample array");
         for (;;) {
             std::unique_lock<std::mutex> lock(dispatchMutex);
             dispatchCv.wait(lock, [this] { return dispatchStop || dispatchBusy; });
@@ -168,20 +171,17 @@ struct FrameSampler {
             const uint64_t epoch = dispatchEpoch;
             lock.unlock();
             // Buffer remains exclusively owned by this worker until busy clears.
-            if (gSamplingEnabled.load() && epoch == gSamplingEpoch.load()) {
-                jbyteArray bytes = env->NewByteArray(kBytes);
-                if (!clearJavaException(env, "sample array") && bytes) {
-                    env->SetByteArrayRegion(bytes, 0, kBytes, dispatchBytes.data());
-                    if (!clearJavaException(env, "sample copy")) {
-                        env->CallVoidMethod(gBridge, callback, bytes, ts, static_cast<jlong>(epoch));
-                        clearJavaException(env, "sample dispatch");
-                    }
-                    env->DeleteLocalRef(bytes);
+            if (reusableBytes && gSamplingEnabled.load() && epoch == gSamplingEpoch.load()) {
+                env->SetByteArrayRegion(reusableBytes, 0, kBytes, dispatchBytes.data());
+                if (!clearJavaException(env, "sample copy")) {
+                    env->CallVoidMethod(gBridge, callback, reusableBytes, ts, static_cast<jlong>(epoch));
+                    clearJavaException(env, "sample dispatch");
                 }
             }
             lock.lock();
             dispatchBusy = false;
         }
+        if (reusableBytes) env->DeleteLocalRef(reusableBytes);
         gVm->DetachCurrentThread();
     }
 
@@ -216,7 +216,7 @@ struct FrameSampler {
         }
         auto now = std::chrono::steady_clock::now();
         if (!enabled || !newFrame || !video.ready ||
-            now - last < std::chrono::milliseconds(40)) return;
+            now - last < std::chrono::milliseconds(30)) return;
         {
             std::unique_lock<std::mutex> lock(dispatchMutex, std::try_to_lock);
             if (!lock || dispatchBusy) return;

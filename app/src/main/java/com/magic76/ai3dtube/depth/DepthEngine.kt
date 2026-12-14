@@ -44,10 +44,15 @@ class TfliteDepthEngine(
     private var gpuDelegate: GpuDelegate? = null
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * inputWidth * inputHeight * 3).order(ByteOrder.nativeOrder())
+    private val inputFloats = inputBuffer.asFloatBuffer()
     private val outputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * inputWidth * inputHeight).order(ByteOrder.nativeOrder())
+    private val outputFloats = outputBuffer.asFloatBuffer()
     private val intPixels = IntArray(inputWidth * inputHeight)
     private val depthBytes = ByteArray(inputWidth * inputHeight)
+    private val rLut = FloatArray(256) { (it / 255f - 0.485f) / 0.229f }
+    private val gLut = FloatArray(256) { (it / 255f - 0.456f) / 0.224f }
+    private val bLut = FloatArray(256) { (it / 255f - 0.406f) / 0.225f }
 
     // Legacy MainActivity uses a migrating coroutine; CPU by default. GPU is opt-in
     // for callers that construct, estimate and close on the same dedicated thread.
@@ -73,6 +78,12 @@ class TfliteDepthEngine(
                             setPrecisionLossAllowed(true)
                             setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
                         }
+                    }
+                    // Cache compiled OpenCL GPU shader graph on Quest 3 storage (4s cold start -> <0.3s)
+                    try {
+                        gpuOpts.setSerializationParams(context.cacheDir.absolutePath, "midas_v21_small_fp16")
+                    } catch (se: Throwable) {
+                        Log.w(TAG, "GPU serialization cache unsupported: ${se.message}")
                     }
                     gpuDelegate = GpuDelegate(gpuOpts)
                     openInterpreter(true)
@@ -160,17 +171,36 @@ class TfliteDepthEngine(
             if (scaled !== frame) scaled.recycle()
         }
 
-        // Normalize RGB with MiDaS ImageNet mean/std
-        inputBuffer.rewind()
+        // Normalize RGB with precomputed MiDaS ImageNet LUT
+        inputFloats.rewind()
         for (px in intPixels) {
-            val r = (((px shr 16) and 0xFF) / 255f - 0.485f) / 0.229f
-            val g = (((px shr 8) and 0xFF) / 255f - 0.456f) / 0.224f
-            val b = ((px and 0xFF) / 255f - 0.406f) / 0.225f
-            inputBuffer.putFloat(r)
-            inputBuffer.putFloat(g)
-            inputBuffer.putFloat(b)
+            inputFloats.put(rLut[(px shr 16) and 0xFF])
+            inputFloats.put(gLut[(px shr 8) and 0xFF])
+            inputFloats.put(bLut[px and 0xFF])
         }
+        return runPreparedInput(interp, t0)
+    }
 
+    /** Zero-Bitmap fast path: directly reads 256x256 RGBA8888 bytes into FloatBuffer via LUT. */
+    @Synchronized
+    fun estimateRgba(rgba: ByteArray): DepthFrame {
+        requireOwnerIfGpu()
+        val t0 = System.nanoTime()
+        val interp = interpreter ?: return estimate(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        val total = inputWidth * inputHeight
+        require(rgba.size == total * 4)
+        inputFloats.rewind()
+        var j = 0
+        for (i in 0 until total) {
+            inputFloats.put(rLut[rgba[j].toInt() and 0xFF])
+            inputFloats.put(gLut[rgba[j + 1].toInt() and 0xFF])
+            inputFloats.put(bLut[rgba[j + 2].toInt() and 0xFF])
+            j += 4
+        }
+        return runPreparedInput(interp, t0)
+    }
+
+    private fun runPreparedInput(interp: Interpreter, t0: Long): DepthFrame {
         inputBuffer.rewind()
         outputBuffer.rewind()
         try {
@@ -195,19 +225,19 @@ class TfliteDepthEngine(
             }
         }
 
-        outputBuffer.rewind()
+        outputFloats.rewind()
         var minV = Float.POSITIVE_INFINITY
         var maxV = Float.NEGATIVE_INFINITY
         val total = inputWidth * inputHeight
         for (i in 0 until total) {
-            val v = outputBuffer.getFloat(i * 4)
+            val v = outputFloats.get(i)
             check(v.isFinite()) { "Non-finite model depth output" }
             if (v < minV) minV = v
             if (v > maxV) maxV = v
         }
-        val span = (maxV - minV).coerceAtLeast(1e-5f)
+        val invSpan = 255f / (maxV - minV).coerceAtLeast(1e-5f)
         for (i in 0 until total) {
-            val norm = ((outputBuffer.getFloat(i * 4) - minV) / span * 255f).toInt().coerceIn(0, 255)
+            val norm = ((outputFloats.get(i) - minV) * invSpan).toInt().coerceIn(0, 255)
             depthBytes[i] = norm.toByte()
         }
 

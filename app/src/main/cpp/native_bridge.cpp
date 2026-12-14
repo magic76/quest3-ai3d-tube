@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <algorithm>
 #include <cmath>
@@ -407,7 +408,7 @@ void runOpenXrLoop() {
         if (XR_FAILED(xrBeginFrame(session, &beginInfo))) continue;
         actions.tick(session, focused);
         const bool newFrame = video.tick();
-        sampler.tick(env, video, newFrame);
+        sampler.tick(video, newFrame);
 
         std::vector<XrCompositionLayerProjectionView> projViews(viewCount, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         std::vector<XrView> views(viewCount, {XR_TYPE_VIEW});
@@ -548,6 +549,7 @@ JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeStop(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lifecycle(gLifecycleMutex);
     gSamplingEnabled.store(false);
+    ++gSamplingEpoch;
     gRunning.store(false);
     if (gXrThread.joinable()) gXrThread.join();
     if (gBridge) { env->DeleteGlobalRef(gBridge); gBridge = nullptr; }
@@ -627,9 +629,12 @@ JNIEXPORT jfloat JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetDepthStrength(JNIEnv*, jobject) {
     return gDepthStrength.load();
 }
-JNIEXPORT void JNICALL
+JNIEXPORT jlong JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetFrameSamplingEnabled(JNIEnv*, jobject, jboolean enabled) {
+    gSamplingEnabled.store(false);
+    const auto epoch = ++gSamplingEpoch;
     gSamplingEnabled.store(enabled == JNI_TRUE);
+    return static_cast<jlong>(epoch);
 }
 
 } // extern "C"

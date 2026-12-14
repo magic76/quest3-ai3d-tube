@@ -22,7 +22,10 @@ object NativeXrBridge {
     external fun nativeUploadHudRgba(width: Int, height: Int, rgba: ByteArray)
     external fun nativeIsHudVisible(): Boolean
     external fun nativeIsPickerVisible(): Boolean
+    external fun nativeSetKeyboardVisible(visible: Boolean)
+    external fun nativeIsKeyboardVisible(): Boolean
     external fun nativeGetScreenWidth(): Float
+    external fun nativeGetCurvedScreen(): Boolean
     external fun nativeSetScreenGeometry(distanceMeters: Float, widthMeters: Float)
     external fun nativeNotifyVideoFrameAvailable()
 
@@ -78,9 +81,13 @@ object NativeXrBridge {
     const val GESTURE_FORWARD_10S = 3
     const val GESTURE_CYCLE_QUALITY = 4
     const val GESTURE_OPEN_PICKER = 5
+    const val GESTURE_OPEN_KEYBOARD = 6
+    const val GESTURE_PAGE_PREV = 7
+    const val GESTURE_PAGE_NEXT = 8
     const val GESTURE_PICK_TAB_BASE = 20
     const val GESTURE_PICK_VIDEO_BASE = 30
     const val GESTURE_SEEK_PERCENT_BASE = 100
+    const val GESTURE_KB_KEY_BASE = 300
 
     fun interface GestureCallback {
         fun onGestureAction(action: Int)

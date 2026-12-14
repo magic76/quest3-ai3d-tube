@@ -140,7 +140,7 @@ class YouTubeSource : VideoSource {
                 )
             }
             .distinctBy { it.url }
-            .take(12)
+            .take(24)
             .toList()
         selectYouTubeStream(info.name, live, mp4, info.hlsUrl, videoOnly, bestAudio, maxHeight)
             .copy(relatedItems = related)
@@ -177,7 +177,7 @@ class YouTubeSearchService {
                 )
             }
             .distinctBy { it.url }
-            .take(15)
+            .take(24)
             .toList()
     }
 }

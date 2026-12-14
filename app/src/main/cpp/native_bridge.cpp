@@ -38,7 +38,8 @@ std::atomic<float> gScreenWidth{3.6f};
 std::atomic<bool> gVideoFrameDirty{false};
 std::atomic<bool> gIsPlaying{true};
 std::atomic<int> gQualityTier{2}; // 0=1080p, 1=2K(1440p), 2=4K(2160p)
-std::atomic<bool> gPickerVisible{false};
+std::atomic<bool> gPickerVisible{true};
+std::atomic<bool> gKeyboardVisible{false};
 std::atomic<bool> gHudVisible{true};
 
 std::mutex gDepthMutex;
@@ -887,9 +888,24 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeIsPickerVisible(JNIEnv*, jobje
     return gPickerVisible.load() ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetKeyboardVisible(JNIEnv*, jobject, jboolean visible) {
+    gKeyboardVisible.store(visible == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeIsKeyboardVisible(JNIEnv*, jobject) {
+    return gKeyboardVisible.load() ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jfloat JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetScreenWidth(JNIEnv*, jobject) {
     return gScreenWidth.load();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetCurvedScreen(JNIEnv*, jobject) {
+    return gCurvedScreen.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

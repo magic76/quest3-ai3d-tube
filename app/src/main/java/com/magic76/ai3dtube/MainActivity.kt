@@ -55,9 +55,13 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var relatedVideos: List<YouTubeSearchResult> = emptyList()
     @Volatile
-    private var pickerItems: List<YouTubeSearchResult> = emptyList()
+    private var pickerAllItems: List<YouTubeSearchResult> = emptyList()
+    @Volatile
+    private var pickerPage = 0
     @Volatile
     private var pickerTab = 0
+    @Volatile
+    private var searchQuery = ""
     @Volatile
     private var currentTitle = "AI 3D Tube"
     @Volatile
@@ -75,10 +79,11 @@ class MainActivity : AppCompatActivity() {
                     val posMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
                     val durMs = p?.duration?.takeIf { it > 0L } ?: 0L
                     val mode3d = NativeXrBridge.nativeGetMode3d()
+                    val curved = NativeXrBridge.nativeGetCurvedScreen()
                     val depth = NativeXrBridge.nativeGetDepthStrength()
                     val widthM = NativeXrBridge.nativeGetScreenWidth()
-                    val pickerOpen = NativeXrBridge.nativeIsPickerVisible()
-                    val key = "$currentTitle|$playing|${posMs / 1000L}|${durMs / 1000L}|$mode3d|${(depth * 1000).toInt()}|$qualityTier|${(widthM * 10).toInt()}|$pickerOpen"
+                    val sidebarOpen = NativeXrBridge.nativeIsPickerVisible()
+                    val key = "$currentTitle|$playing|${posMs / 1000L}|${durMs / 1000L}|$mode3d|$curved|${(depth * 1000).toInt()}|$qualityTier|${(widthM * 10).toInt()}|$sidebarOpen"
                     if (key != lastKey) {
                         lastKey = key
                         val rgba = withContext(Dispatchers.Default) {
@@ -88,16 +93,17 @@ class MainActivity : AppCompatActivity() {
                                 positionMs = posMs,
                                 durationMs = durMs,
                                 mode3d = mode3d,
+                                curvedScreen = curved,
                                 depthStrength = depth,
                                 qualityTier = qualityTier,
                                 screenWidthMeters = widthM,
-                                pickerOpen = pickerOpen,
+                                sidebarOpen = sidebarOpen,
                             )
                         }
                         NativeXrBridge.nativeUploadHudRgba(VrHudRenderer.WIDTH, VrHudRenderer.HEIGHT, rgba)
                     }
                 }
-                delay(400L)
+                delay(350L)
             }
         }
     }
@@ -106,7 +112,7 @@ class MainActivity : AppCompatActivity() {
         val combined = LinkedHashMap<String, YouTubeSearchResult>()
         relatedVideos.forEach { combined.putIfAbsent(it.url, it) }
         synchronized(playHistory) { playHistory.forEach { combined.putIfAbsent(it.url, it) } }
-        return combined.values.take(12).map {
+        return combined.values.take(24).map {
             RemoteSearchResult(
                 title = it.title,
                 url = it.url,
@@ -116,28 +122,119 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderCurrentSidebarPage(loading: Boolean = false) {
+        scope.launch {
+            try {
+                if (NativeXrBridge.nativeIsKeyboardVisible()) {
+                    val kbRgba = withContext(Dispatchers.Default) { VrPickerRenderer.renderKeyboardRgba(searchQuery) }
+                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, kbRgba)
+                    return@launch
+                }
+                val totalPages = ((pickerAllItems.size + VrPickerRenderer.PAGE_SIZE - 1) / VrPickerRenderer.PAGE_SIZE).coerceAtLeast(1)
+                pickerPage = pickerPage.coerceIn(0, totalPages - 1)
+                val start = pickerPage * VrPickerRenderer.PAGE_SIZE
+                val pageSlice = if (loading) emptyList() else pickerAllItems.drop(start).take(VrPickerRenderer.PAGE_SIZE)
+                val rgba = VrPickerRenderer.renderBrowseRgba(
+                    items = pageSlice,
+                    activeTab = pickerTab,
+                    pageIndex = pickerPage,
+                    totalPages = totalPages,
+                    searchQuery = searchQuery,
+                    loading = loading,
+                )
+                NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, rgba)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to render sidebar: ${e.message}")
+            }
+        }
+    }
+
     private fun refreshVrPicker(tabIndex: Int = pickerTab) {
         pickerTab = tabIndex.coerceIn(0, VrPickerRenderer.TAB_LABELS.lastIndex)
+        pickerPage = 0
+        NativeXrBridge.nativeSetKeyboardVisible(false)
         scope.launch {
             try {
                 if (pickerTab == 0) {
                     val items = relatedVideos.ifEmpty {
                         synchronized(playHistory) { playHistory.toList() }
                     }
-                    pickerItems = items.take(6)
-                    val rgba = VrPickerRenderer.renderRgba(pickerItems, pickerTab, remoteUrlLabel)
-                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, rgba)
+                    pickerAllItems = items.take(24)
+                    renderCurrentSidebarPage(loading = false)
                 } else {
-                    val loadingRgba = VrPickerRenderer.renderRgba(emptyList(), pickerTab, remoteUrlLabel, loading = true)
-                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, loadingRgba)
+                    renderCurrentSidebarPage(loading = true)
                     val query = VrPickerRenderer.TAB_QUERIES[pickerTab]
-                    val results = withContext(Dispatchers.IO) { youtubeSearch.search(query) }.take(6)
-                    pickerItems = results
-                    val rgba = VrPickerRenderer.renderRgba(pickerItems, pickerTab, remoteUrlLabel)
-                    NativeXrBridge.nativeUploadPickerRgba(VrPickerRenderer.WIDTH, VrPickerRenderer.HEIGHT, rgba)
+                    val results = withContext(Dispatchers.IO) { youtubeSearch.search(query) }.take(24)
+                    pickerAllItems = results
+                    pickerPage = 0
+                    renderCurrentSidebarPage(loading = false)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to refresh VR picker: ${e.message}")
+            }
+        }
+    }
+
+    private fun executeVrSearch(query: String) {
+        val q = query.trim()
+        NativeXrBridge.nativeSetKeyboardVisible(false)
+        if (q.isEmpty()) {
+            renderCurrentSidebarPage(loading = false)
+            return
+        }
+        searchQuery = q
+        pickerTab = -1
+        pickerPage = 0
+        scope.launch {
+            try {
+                renderCurrentSidebarPage(loading = true)
+                val results = withContext(Dispatchers.IO) { youtubeSearch.search(q) }.take(24)
+                pickerAllItems = results
+                pickerPage = 0
+                renderCurrentSidebarPage(loading = false)
+            } catch (e: Exception) {
+                Log.e(TAG, "VR search failed ($q): ${e.message}")
+                renderCurrentSidebarPage(loading = false)
+            }
+        }
+    }
+
+    private fun handleVrKeyboardKey(keyCode: Int) {
+        when (keyCode) {
+            0 -> { // Backspace
+                if (searchQuery.isNotEmpty()) searchQuery = searchQuery.dropLast(1)
+                renderCurrentSidebarPage()
+            }
+            1 -> { // Back to browse
+                NativeXrBridge.nativeSetKeyboardVisible(false)
+                renderCurrentSidebarPage()
+            }
+            in 10..17 -> { // Quick Chinese chips -> search immediately!
+                val chip = VrPickerRenderer.QUICK_CHIPS[keyCode - 10]
+                val q = if (searchQuery.isBlank()) chip else "$searchQuery $chip"
+                executeVrSearch(q)
+            }
+            in 20..59 -> { // 4x10 QWERTY + numbers
+                val idx = keyCode - 20
+                val r = idx / 10
+                val c = idx % 10
+                if (searchQuery.length < 40) {
+                    searchQuery += VrPickerRenderer.KB_ROWS[r][c]
+                }
+                renderCurrentSidebarPage()
+            }
+            60 -> { // Clear
+                searchQuery = ""
+                renderCurrentSidebarPage()
+            }
+            61 -> { // Space
+                if (searchQuery.isNotEmpty() && !searchQuery.endsWith(" ") && searchQuery.length < 40) {
+                    searchQuery += " "
+                }
+                renderCurrentSidebarPage()
+            }
+            62 -> { // Submit search
+                executeVrSearch(searchQuery)
             }
         }
     }
@@ -180,18 +277,38 @@ class MainActivity : AppCompatActivity() {
                         playUrl(state.currentUrl, resumePos)
                     }
                     NativeXrBridge.GESTURE_OPEN_PICKER -> {
-                        refreshVrPicker(pickerTab)
+                        if (pickerAllItems.isEmpty()) refreshVrPicker(0) else renderCurrentSidebarPage()
+                    }
+                    NativeXrBridge.GESTURE_OPEN_KEYBOARD -> {
+                        renderCurrentSidebarPage()
+                    }
+                    NativeXrBridge.GESTURE_PAGE_PREV -> {
+                        if (pickerPage > 0) {
+                            pickerPage--
+                            renderCurrentSidebarPage()
+                        }
+                    }
+                    NativeXrBridge.GESTURE_PAGE_NEXT -> {
+                        val totalPages = ((pickerAllItems.size + VrPickerRenderer.PAGE_SIZE - 1) / VrPickerRenderer.PAGE_SIZE).coerceAtLeast(1)
+                        if (pickerPage + 1 < totalPages) {
+                            pickerPage++
+                            renderCurrentSidebarPage()
+                        }
                     }
                     in NativeXrBridge.GESTURE_PICK_TAB_BASE until (NativeXrBridge.GESTURE_PICK_TAB_BASE + 4) -> {
                         val tab = action - NativeXrBridge.GESTURE_PICK_TAB_BASE
                         refreshVrPicker(tab)
                     }
-                    in NativeXrBridge.GESTURE_PICK_VIDEO_BASE until (NativeXrBridge.GESTURE_PICK_VIDEO_BASE + 6) -> {
-                        val idx = action - NativeXrBridge.GESTURE_PICK_VIDEO_BASE
-                        pickerItems.getOrNull(idx)?.let { chosen ->
-                            Log.i(TAG, "VR Picker selected: ${chosen.title} (${chosen.url})")
+                    in NativeXrBridge.GESTURE_PICK_VIDEO_BASE until (NativeXrBridge.GESTURE_PICK_VIDEO_BASE + 8) -> {
+                        val slot = action - NativeXrBridge.GESTURE_PICK_VIDEO_BASE
+                        val globalIdx = pickerPage * VrPickerRenderer.PAGE_SIZE + slot
+                        pickerAllItems.getOrNull(globalIdx)?.let { chosen ->
+                            Log.i(TAG, "VR Sidebar selected: ${chosen.title} (${chosen.url})")
                             playUrl(chosen.url)
                         }
+                    }
+                    in NativeXrBridge.GESTURE_KB_KEY_BASE..(NativeXrBridge.GESTURE_KB_KEY_BASE + 70) -> {
+                        handleVrKeyboardKey(action - NativeXrBridge.GESTURE_KB_KEY_BASE)
                     }
                     in NativeXrBridge.GESTURE_SEEK_PERCENT_BASE..(NativeXrBridge.GESTURE_SEEK_PERCENT_BASE + 100) -> {
                         val pct = action - NativeXrBridge.GESTURE_SEEK_PERCENT_BASE

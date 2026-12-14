@@ -33,6 +33,17 @@ jobs:
             "ndk;26.3.11579264" \
             "cmake;3.22.1"
 
+      - name: Download and verify MiDaS v2.1 Small model
+        run: |
+          set -euo pipefail
+          model=app/src/main/assets/models/midas_v21_small.tflite
+          mkdir -p "$(dirname "$model")"
+          # MiDaS weights MIT; EfficientNet-Lite3 Apache-2.0. See depth/README.md.
+          curl --fail --location --retry 3 --output "$model.tmp" \
+            https://huggingface.co/litert-community/MiDaS-small/resolve/b6f24f361d9e1bce8f33e970aebcb9e5e2d1a12c/midas_small_256_fp16.tflite
+          echo "bec9bce704789e504ec306196fcb0aabe90fd25c2b9d7db382339741950890ca  $model.tmp" | sha256sum --check --strict
+          mv "$model.tmp" "$model"
+
       - name: Assemble Debug APK (arm64-v8a)
         run: gradle assembleDebug --stacktrace
 

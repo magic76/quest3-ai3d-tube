@@ -27,58 +27,40 @@ uniform float uDepthStrength;
 uniform int uMode3d;
 
 float depthAt(vec2 p) {
-    // DepthEma uploads GL bottom-left origin (row 0 = bottom), while vUv.y=0 is top!
+    // DepthEma uploads GL bottom-left origin (row 0 = bottom), while vUv.y=0 is top.
     return texture(uDepthTex, vec2(clamp(p.x, 0.0, 1.0), 1.0 - clamp(p.y, 0.0, 1.0))).r;
 }
-float smoothDepth(vec2 p) {
-    vec2 px = 1.0 / vec2(textureSize(uDepthTex, 0));
-    float c = depthAt(p);
-    float total = c * 4.0;
-    float weight = 4.0;
-    // Avoid mixing foreground and background across strong depth edges.
-    for (int i = 0; i < 4; ++i) {
-        vec2 offset = i == 0 ? vec2(px.x, 0) : i == 1 ? vec2(-px.x, 0)
-                    : i == 2 ? vec2(0, px.y) : vec2(0, -px.y);
-        float d = depthAt(p + offset);
-        float w = 1.0 - smoothstep(0.04, 0.15, abs(d - c));
-        total += d * w;
-        weight += w;
-    }
-    return total / weight;
+
+// Wide, soft 9-tap Gaussian depth blur: eliminates sharp foreground/background
+// step discontinuities that cause visible "halo / glow" bands around people.
+float softDepth(vec2 p) {
+    vec2 stepUv = 2.5 / vec2(textureSize(uDepthTex, 0));
+    float d = depthAt(p) * 0.250;
+    d += depthAt(p + vec2( stepUv.x, 0.0)) * 0.125;
+    d += depthAt(p + vec2(-stepUv.x, 0.0)) * 0.125;
+    d += depthAt(p + vec2(0.0,  stepUv.y)) * 0.125;
+    d += depthAt(p + vec2(0.0, -stepUv.y)) * 0.125;
+    d += depthAt(p + vec2( stepUv.x,  stepUv.y)) * 0.0625;
+    d += depthAt(p + vec2(-stepUv.x,  stepUv.y)) * 0.0625;
+    d += depthAt(p + vec2( stepUv.x, -stepUv.y)) * 0.0625;
+    d += depthAt(p + vec2(-stepUv.x, -stepUv.y)) * 0.0625;
+    return d;
 }
-float disparity(float d) { return (d - 0.5) * uDepthStrength * uEyeSign; }
+
 vec2 sourceUV(vec2 uv) {
     return (uVideoTransform * vec4(clamp(uv.x, 0.0, 1.0),
               1.0 - clamp(uv.y, 0.0, 1.0), 0.0, 1.0)).xy;
 }
+
 void main() {
     vec2 uv = vUv;
     if (uMode3d == 1 && uDepthStrength > 0.0) {
-        float d = smoothDepth(uv);
-        float shift = disparity(d);
-        vec2 candidate = uv + vec2(shift, 0);
-        float warpedDepth = depthAt(candidate);
-        // Inverse-warp consistency: if a foreground/background jump leaves a
-        // hole, prefer a nearby background sample over stretching foreground.
-        float err = abs(candidate.x - disparity(warpedDepth) - uv.x);
-        if (abs(warpedDepth - d) > 0.10 && err > 0.0015) {
-            float stepX = max(1.0 / float(textureSize(uDepthTex, 0).x), abs(shift) * 0.5);
-            float bestDepth = warpedDepth;
-            for (int i = 1; i <= 3; ++i) {
-                vec2 q = uv + vec2(float(i) * stepX * -uEyeSign, 0);
-                float qDepth = depthAt(q);
-                if (q.x >= 0.0 && q.x <= 1.0 && qDepth < bestDepth) {
-                    candidate = q;
-                    bestDepth = qDepth;
-                }
-            }
-            // Fade the warp at unresolved edges rather than expose a hole.
-            if (bestDepth >= warpedDepth - 0.03)
-                candidate = mix(uv, candidate, 0.25);
-        }
-        float border = smoothstep(0.0, max(0.002, uDepthStrength * 0.5),
+        // Pure smooth continuous parallax warp (no hard branch jumps = zero halo!)
+        float d = softDepth(uv);
+        float shift = (d - 0.5) * uDepthStrength * uEyeSign;
+        float border = smoothstep(0.0, max(0.015, uDepthStrength * 1.5),
                                   min(uv.x, 1.0 - uv.x));
-        uv = mix(uv, candidate, border);
+        uv.x = clamp(uv.x + shift * border, 0.001, 0.999);
     }
     fragColor = texture(uVideoTex, sourceUV(uv));
 }
@@ -95,6 +77,7 @@ void main() {
     gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
 }
 )GLSL";
+
 static const char* kSampleFragmentShader = R"GLSL(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;

@@ -70,20 +70,21 @@ internal fun selectYouTubeStream(
     hlsUrl: String?,
     videoOnly: List<MuxedVideo> = emptyList(),
     audioUrl: String? = null,
+    maxHeight: Int = 2160,
 ): ResolvedStream {
     val hls = hlsUrl?.takeIf { it.startsWith("https://") }
     if (hls != null && isLive) {
         return ResolvedStream(title, hls, true, width = 0, height = 0)
     }
-    // Prefer crisp 1080p/720p adaptive video + separate audio (ExoPlayer MergingMediaSource)
+    // Prefer crisp adaptive video (up to maxHeight: 1080p / 1440p 2K / 2160p 4K) + best audio
     if (!isLive && !audioUrl.isNullOrBlank() && audioUrl.startsWith("https://")) {
-        val bestVo = videoOnly.filter { it.height in 720..1080 && it.width > 0 && it.url.startsWith("https://") }
+        val bestVo = videoOnly.filter { it.height in 480..maxHeight && it.width > 0 && it.url.startsWith("https://") }
             .maxByOrNull { it.height }
         if (bestVo != null) {
             return ResolvedStream(title, bestVo.url, false, bestVo.width, bestVo.height, audioStreamUrl = audioUrl)
         }
     }
-    val best = mp4.filter { it.height in 1..1080 && it.width > 0 && it.url.startsWith("https://") }
+    val best = mp4.filter { it.height in 1..maxHeight && it.width > 0 && it.url.startsWith("https://") }
         .maxByOrNull { it.height }
     if (hls != null && (best == null || best.height < 720)) {
         return ResolvedStream(title, hls, isLive, width = 0, height = 0)
@@ -97,7 +98,7 @@ internal fun selectYouTubeStream(
 class YouTubeSource : VideoSource {
     override fun supports(inputUrl: String): Boolean = YouTubeUrls.supports(inputUrl)
 
-    override suspend fun resolve(inputUrl: String): ResolvedStream = withContext(Dispatchers.IO) {
+    override suspend fun resolve(inputUrl: String, maxHeight: Int): ResolvedStream = withContext(Dispatchers.IO) {
         val info = YouTubeExtractor.stream(YouTubeUrls.normalize(inputUrl))
         require((info.contentAvailability == ContentAvailability.AVAILABLE ||
             info.contentAvailability == ContentAvailability.UNKNOWN) &&
@@ -119,7 +120,7 @@ class YouTubeSource : VideoSource {
             it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.content.startsWith("https://")
         }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { it.format == MediaFormat.M4A }.thenByDescending { it.averageBitrate })
             .firstOrNull()?.content
-        selectYouTubeStream(info.name, live, mp4, info.hlsUrl, videoOnly, bestAudio)
+        selectYouTubeStream(info.name, live, mp4, info.hlsUrl, videoOnly, bestAudio, maxHeight)
     }
 }
 

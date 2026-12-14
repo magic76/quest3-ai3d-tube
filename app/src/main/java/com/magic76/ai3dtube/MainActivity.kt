@@ -46,6 +46,14 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var state = ControlState()
+    @Volatile
+    private var qualityTier = 2 // 0=1080p, 1=1440p(2K), 2=2160p(4K)
+
+    private fun maxHeightForTier(tier: Int): Int = when (tier) {
+        0 -> 1080
+        1 -> 1440
+        else -> 2160
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,6 +77,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     NativeXrBridge.GESTURE_FORWARD_10S -> {
                         p.seekTo(p.currentPosition + 10_000L)
+                    }
+                    NativeXrBridge.GESTURE_CYCLE_QUALITY -> {
+                        qualityTier = (qualityTier + 1) % 3
+                        NativeXrBridge.nativeSetQualityTier(qualityTier)
+                        val resumePos = p.currentPosition.coerceAtLeast(0L)
+                        Log.i(TAG, "Cycling quality tier -> ${maxHeightForTier(qualityTier)}p at ${resumePos}ms")
+                        playUrl(state.currentUrl, resumePos)
                     }
                 }
             }
@@ -106,7 +121,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupExoPlayer() {
         val trackSelector = DefaultTrackSelector(this).apply {
-            setParameters(buildUponParameters().setMaxVideoSize(1920, 1080))
+            setParameters(buildUponParameters().setMaxVideoSize(3840, 2160))
         }
         val exo = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
@@ -227,10 +242,11 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "RemoteControlServer started on ${bindAddr.hostAddress}:8787")
     }
 
-    private fun playUrl(inputUrl: String) {
+    private fun playUrl(inputUrl: String, seekMs: Long = 0L) {
         scope.launch {
             try {
-                val resolved = withContext(Dispatchers.IO) { sourceRegistry.resolve(inputUrl) }
+                val maxH = maxHeightForTier(qualityTier)
+                val resolved = withContext(Dispatchers.IO) { sourceRegistry.resolve(inputUrl, maxH) }
                 state = state.copy(currentUrl = inputUrl)
                 startDepthPipeline()
                 player?.apply {
@@ -244,11 +260,13 @@ class MainActivity : AppCompatActivity() {
                         setMediaItem(MediaItem.fromUri(resolved.streamUrl))
                     }
                     prepare()
+                    if (seekMs > 0L) seekTo(seekMs)
                     play()
                 }
+                NativeXrBridge.nativeSetQualityTier(qualityTier)
                 NativeXrBridge.nativeSet3dParams(state.mode3d, state.depthStrength)
                 NativeXrBridge.nativeSetScreenGeometry(state.screenDistanceMeters, state.screenWidthMeters)
-                Log.i(TAG, "Playing resolved stream: ${resolved.title} (${resolved.width}x${resolved.height}, mergedAudio=${resolved.audioStreamUrl != null})")
+                Log.i(TAG, "Playing resolved stream: ${resolved.title} (${resolved.width}x${resolved.height}, cap=${maxH}p, mergedAudio=${resolved.audioStreamUrl != null})")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to resolve/play URL ($inputUrl): ${e.message}")
             }

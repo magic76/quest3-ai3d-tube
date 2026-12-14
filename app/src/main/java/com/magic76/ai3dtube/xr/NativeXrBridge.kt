@@ -16,6 +16,7 @@ object NativeXrBridge {
     external fun nativeUploadDepthMap(width: Int, height: Int, data: ByteArray)
     external fun nativeSet3dParams(enabled: Boolean, strength: Float)
     external fun nativeSetPlayingState(playing: Boolean)
+    external fun nativeSetQualityTier(tier: Int)
     external fun nativeSetScreenGeometry(distanceMeters: Float, widthMeters: Float)
     external fun nativeNotifyVideoFrameAvailable()
 
@@ -69,6 +70,7 @@ object NativeXrBridge {
     const val GESTURE_PLAY_PAUSE = 1
     const val GESTURE_REWIND_10S = 2
     const val GESTURE_FORWARD_10S = 3
+    const val GESTURE_CYCLE_QUALITY = 4
 
     fun interface GestureCallback {
         fun onGestureAction(action: Int)

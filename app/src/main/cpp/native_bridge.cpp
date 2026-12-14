@@ -37,6 +37,7 @@ std::atomic<float> gScreenDist{3.2f};
 std::atomic<float> gScreenWidth{3.6f};
 std::atomic<bool> gVideoFrameDirty{false};
 std::atomic<bool> gIsPlaying{true};
+std::atomic<int> gQualityTier{2}; // 0=1080p, 1=2K(1440p), 2=4K(2160p)
 
 std::mutex gDepthMutex;
 std::vector<uint8_t> gDepthStaging;
@@ -415,12 +416,23 @@ void runOpenXrLoop() {
         closeSession();
     };
     for (uint32_t i = 0; i < viewCount; ++i) {
+        // Supersample Quest 3 eye swapchain (~1.25x, capped at 2560) for crisp 2K/4K cinema detail
+        const uint32_t targetW = std::min<uint32_t>(
+            std::min<uint32_t>(viewConfigs[i].maxImageRectWidth, 2560u),
+            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectWidth * 1.25f)
+        );
+        const uint32_t targetH = std::min<uint32_t>(
+            std::min<uint32_t>(viewConfigs[i].maxImageRectHeight, 2560u),
+            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectHeight * 1.25f)
+        );
+        viewConfigs[i].recommendedImageRectWidth = targetW;
+        viewConfigs[i].recommendedImageRectHeight = targetH;
         XrSwapchainCreateInfo scInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         scInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
         scInfo.format = format;
         scInfo.sampleCount = 1;
-        scInfo.width = viewConfigs[i].recommendedImageRectWidth;
-        scInfo.height = viewConfigs[i].recommendedImageRectHeight;
+        scInfo.width = targetW;
+        scInfo.height = targetH;
         scInfo.faceCount = 1;
         scInfo.arraySize = 1;
         scInfo.mipCount = 1;
@@ -676,6 +688,11 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadDepthMap(
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetPlayingState(JNIEnv*, jobject, jboolean playing) {
     gIsPlaying.store(playing == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetQualityTier(JNIEnv*, jobject, jint tier) {
+    gQualityTier.store(tier);
 }
 
 JNIEXPORT void JNICALL

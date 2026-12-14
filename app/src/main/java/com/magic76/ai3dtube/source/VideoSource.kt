@@ -16,7 +16,7 @@ data class ResolvedStream(
 
 interface VideoSource {
     fun supports(inputUrl: String): Boolean
-    suspend fun resolve(inputUrl: String): ResolvedStream
+    suspend fun resolve(inputUrl: String, maxHeight: Int = 2160): ResolvedStream
 }
 
 /**
@@ -27,7 +27,7 @@ class DirectUrlSource : VideoSource {
         inputUrl.startsWith("http://", ignoreCase = true) ||
             inputUrl.startsWith("https://", ignoreCase = true)
 
-    override suspend fun resolve(inputUrl: String): ResolvedStream {
+    override suspend fun resolve(inputUrl: String, maxHeight: Int): ResolvedStream {
         return ResolvedStream(
             title = inputUrl.substringAfterLast('/').ifBlank { "Direct Video" },
             streamUrl = inputUrl,
@@ -38,9 +38,9 @@ class DirectUrlSource : VideoSource {
 class VideoSourceRegistry(
     private val sources: List<VideoSource> = listOf(YouTubeSource(), DirectUrlSource()),
 ) {
-    suspend fun resolve(inputUrl: String): ResolvedStream {
+    suspend fun resolve(inputUrl: String, maxHeight: Int = 2160): ResolvedStream {
         val handler = sources.firstOrNull { it.supports(inputUrl) }
             ?: throw IllegalArgumentException("Unsupported URL: $inputUrl")
-        return handler.resolve(inputUrl)
+        return handler.resolve(inputUrl, maxHeight)
     }
 }

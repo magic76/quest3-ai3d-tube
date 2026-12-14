@@ -37,7 +37,8 @@ struct HandGestures {
     static constexpr int kActionPlayPause = 1;
     static constexpr int kActionRewind10s = 2;
     static constexpr int kActionForward10s = 3;
-    static constexpr int kNumButtons = 7;
+    static constexpr int kActionCycleQuality = 4;
+    static constexpr int kNumButtons = 9;
 
     PFN_xrCreateHandTrackerEXT createTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT destroyTracker = nullptr;
@@ -72,16 +73,28 @@ struct HandGestures {
 
     void computeButtons(float screenDist, float screenWidth, BtnRect out[kNumButtons]) const {
         const float halfH = screenWidth * 0.5f * (9.0f / 16.0f);
-        const float btnW = 0.24f;
-        const float btnH = 0.16f;
-        const float gap = 0.04f;
-        const float totalW = kNumButtons * btnW + (kNumButtons - 1) * gap;
-        const float startX = -totalW * 0.5f;
-        const float y0 = -halfH - 0.30f;
+        const float btnW = 0.25f;
+        const float btnH = 0.15f;
+        const float gapX = 0.045f;
+        const float gapY = 0.045f;
         const float z = -screenDist + 0.08f;
-        for (int i = 0; i < kNumButtons; ++i) {
-            const float x0 = startX + i * (btnW + gap);
-            out[i] = { x0, y0, x0 + btnW, y0 + btnH, z };
+        // Clamp dock Y so even on a giant 6m screen the buttons stay comfortably in reach
+        const float row1Y = std::max(-halfH - 0.24f, -1.35f);
+        const float row2Y = row1Y - btnH - gapY;
+
+        // Row 1 (5 buttons): Play/Pause, -10s, +10s, Screen-, Screen+
+        const float r1W = 5 * btnW + 4 * gapX;
+        const float r1X = -r1W * 0.5f;
+        for (int i = 0; i < 5; ++i) {
+            const float x0 = r1X + i * (btnW + gapX);
+            out[i] = { x0, row1Y, x0 + btnW, row1Y + btnH, z };
+        }
+        // Row 2 (4 buttons): 3D/2D, 3D-, 3D+, Quality(1080p/2K/4K)
+        const float r2W = 4 * btnW + 3 * gapX;
+        const float r2X = -r2W * 0.5f;
+        for (int i = 0; i < 4; ++i) {
+            const float x0 = r2X + i * (btnW + gapX);
+            out[5 + i] = { x0, row2Y, x0 + btnW, row2Y + btnH, z };
         }
     }
 
@@ -149,29 +162,39 @@ struct HandGestures {
                 dispatchAction(env, kActionForward10s);
                 break;
             case 3: {
+                const float nextW = std::clamp(gScreenWidth.load() - 0.45f, 2.0f, 6.2f);
+                gScreenWidth.store(nextW);
+                LOGI("3D Button: Screen- -> %.2fm", nextW);
+                break;
+            }
+            case 4: {
+                const float nextW = std::clamp(gScreenWidth.load() + 0.45f, 2.0f, 6.2f);
+                gScreenWidth.store(nextW);
+                LOGI("3D Button: Screen+ -> %.2fm", nextW);
+                break;
+            }
+            case 5: {
                 const bool next = !gMode3d.load();
                 gMode3d.store(next);
                 LOGI("3D Button: 3D/2D -> %d", next ? 1 : 0);
                 break;
             }
-            case 4: {
-                const float next = std::clamp(gDepthStrength.load() - 0.004f, 0.0f, 0.035f);
+            case 6: {
+                const float next = std::clamp(gDepthStrength.load() - 0.004f, 0.0f, 0.032f);
                 gDepthStrength.store(next);
                 LOGI("3D Button: Depth- -> %.4f", next);
                 break;
             }
-            case 5: {
-                const float next = std::clamp(gDepthStrength.load() + 0.004f, 0.0f, 0.035f);
+            case 7: {
+                const float next = std::clamp(gDepthStrength.load() + 0.004f, 0.0f, 0.032f);
                 gDepthStrength.store(next);
                 LOGI("3D Button: Depth+ -> %.4f", next);
                 break;
             }
-            case 6: {
-                const bool next = !gCurvedScreen.load();
-                gCurvedScreen.store(next);
-                LOGI("3D Button: Curved -> %d", next ? 1 : 0);
+            case 8:
+                LOGI("3D Button: Cycle Quality (1080p/2K/4K)");
+                dispatchAction(env, kActionCycleQuality);
                 break;
-            }
         }
     }
 
@@ -312,29 +335,29 @@ struct HandGestures {
                 drawGeom(mvp, t, GL_TRIANGLES, 1, 1, 1, 1);
                 break;
             }
-            case 3: { // 3D stereo glasses icon (two bright lenses)
+            case 3: // Screen Smaller (small box)
+                drawRect(mvp, cx - s*0.65f, cy - s*0.42f, cx + s*0.65f, cy + s*0.42f, z, 1, 1, 1, 1);
+                break;
+            case 4: // Screen Larger (large box)
+                drawRect(mvp, cx - s*1.15f, cy - s*0.72f, cx + s*1.15f, cy + s*0.72f, z, 1, 1, 1, 1);
+                break;
+            case 5: { // 3D stereo glasses icon
                 drawRect(mvp, cx - s*1.1f, cy - s*0.55f, cx - s*0.15f, cy + s*0.55f, z, 1, 1, 1, 1);
                 drawRect(mvp, cx + s*0.15f, cy - s*0.55f, cx + s*1.1f, cy + s*0.55f, z, 1, 1, 1, 1);
                 break;
             }
-            case 4: // Minus -
+            case 6: // 3D Minus -
                 drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
                 break;
-            case 5: // Plus +
+            case 7: // 3D Plus +
                 drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
                 drawRect(mvp, cx - s*0.22f, cy - s, cx + s*0.22f, cy + s, z, 1, 1, 1, 1);
                 break;
-            case 6: { // Flat / Curved bar
-                if (gCurvedScreen.load()) {
-                    std::vector<float> arc = {
-                        cx - s*1.1f, cy - s*0.3f, z,  cx, cy + s*0.35f, z,
-                        cx, cy + s*0.35f, z,  cx + s*1.1f, cy - s*0.3f, z
-                    };
-                    glLineWidth(4.0f);
-                    drawGeom(mvp, arc, GL_LINES, 1, 1, 1, 1);
-                } else {
-                    drawRect(mvp, cx - s*1.1f, cy - s*0.18f, cx + s*1.1f, cy + s*0.18f, z, 1, 1, 1, 1);
-                }
+            case 8: { // Quality tier bars: 1 bar=1080p, 2 bars=2K, 3 bars=4K
+                const int tier = gQualityTier.load();
+                drawRect(mvp, cx - s*0.95f, cy - s*0.6f, cx - s*0.45f, cy + s*0.1f, z, 1, 1, 1, 1);
+                if (tier >= 1) drawRect(mvp, cx - s*0.25f, cy - s*0.6f, cx + s*0.25f, cy + s*0.45f, z, 1, 1, 1, 1);
+                if (tier >= 2) drawRect(mvp, cx + s*0.45f, cy - s*0.6f, cx + s*0.95f, cy + s*0.8f, z, 1, 1, 1, 1);
                 break;
             }
         }
@@ -390,25 +413,31 @@ struct HandGestures {
         BtnRect btns[kNumButtons];
         computeButtons(screenDist, screenWidth, btns);
 
-        // 1. Render 7 clickable 3D control buttons
+        // 1. Render 9 clickable 3D control buttons (2 neat rows)
         for (int i = 0; i < kNumButtons; ++i) {
             const bool hovered = (leftVis.hoveredBtn == i || rightVis.hoveredBtn == i);
             float r = 0.16f, g = 0.20f, b = 0.28f;
             if (i == 0) { r = gIsPlaying.load() ? 0.85f : 0.16f; g = gIsPlaying.load() ? 0.55f : 0.72f; b = 0.22f; }
-            else if (i == 3) { r = mode3d ? 0.20f : 0.28f; g = mode3d ? 0.50f : 0.30f; b = mode3d ? 0.95f : 0.34f; }
-            else if (i == 6) { r = 0.14f; g = 0.48f; b = 0.52f; }
+            else if (i == 3 || i == 4) { r = 0.14f; g = 0.42f; b = 0.48f; } // Screen Size -/+
+            else if (i == 5) { r = mode3d ? 0.20f : 0.28f; g = mode3d ? 0.50f : 0.30f; b = mode3d ? 0.95f : 0.34f; }
+            else if (i == 8) {
+                const int tier = gQualityTier.load();
+                if (tier == 0) { r = 0.16f; g = 0.62f; b = 0.36f; }       // Green = 1080p
+                else if (tier == 1) { r = 0.20f; g = 0.48f; b = 0.92f; }  // Blue = 2K
+                else { r = 0.56f; g = 0.28f; b = 0.88f; }                 // Purple = 4K
+            }
             if (hovered) { r = std::min(1.0f, r + 0.28f); g = std::min(1.0f, g + 0.28f); b = std::min(1.0f, b + 0.28f); }
             drawRect(mvp, btns[i].x0, btns[i].y0, btns[i].x1, btns[i].y1, btns[i].z, r, g, b, 0.95f);
             renderButtonIcon(mvp, i, btns[i]);
         }
 
-        // 2. Thin depth strength indicator bar directly above the buttons
+        // 2. Thin depth strength indicator bar directly above Row 1
         const float barY = btns[0].y1 + 0.03f;
         const float barH = 0.025f;
         const float x0 = btns[0].x0;
-        const float xMax = btns[kNumButtons - 1].x1;
+        const float xMax = btns[4].x1;
         drawRect(mvp, x0, barY, xMax, barY + barH, btns[0].z, 0.14f, 0.17f, 0.24f, 0.9f);
-        const float ratio = std::clamp(strength / 0.035f, 0.03f, 1.0f);
+        const float ratio = std::clamp(strength / 0.032f, 0.03f, 1.0f);
         drawRect(mvp, x0, barY, x0 + (xMax - x0) * ratio, barY + barH, btns[0].z + 0.004f,
                  mode3d ? 0.23f : 0.5f, mode3d ? 0.62f : 0.5f, mode3d ? 1.0f : 0.52f, 1.0f);
 

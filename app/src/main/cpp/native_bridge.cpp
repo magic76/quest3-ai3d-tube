@@ -39,6 +39,7 @@ std::atomic<bool> gVideoFrameDirty{false};
 std::atomic<bool> gIsPlaying{true};
 std::atomic<int> gQualityTier{2}; // 0=1080p, 1=2K(1440p), 2=4K(2160p)
 std::atomic<bool> gPickerVisible{false};
+std::atomic<bool> gHudVisible{true};
 
 std::mutex gDepthMutex;
 std::vector<uint8_t> gDepthStaging;
@@ -51,6 +52,12 @@ std::vector<uint8_t> gPickerStaging;
 int gPickerW = 1024;
 int gPickerH = 640;
 bool gPickerDirty = false;
+
+std::mutex gHudMutex;
+std::vector<uint8_t> gHudStaging;
+int gHudW = 1024;
+int gHudH = 256;
+bool gHudDirty = false;
 
 std::thread gXrThread;
 std::mutex gLifecycleMutex;
@@ -133,7 +140,12 @@ GLuint compileShader(GLenum type, const char* src) {
 struct CinemaActions {
     XrActionSet set = XR_NULL_HANDLE;
     XrAction toggle = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
+    XrAction aimL = XR_NULL_HANDLE, aimR = XR_NULL_HANDLE;
+    XrAction trigL = XR_NULL_HANDLE, trigR = XR_NULL_HANDLE;
+    XrSpace aimSpaceL = XR_NULL_HANDLE, aimSpaceR = XR_NULL_HANDLE;
     bool enabled = false, wasDown = false, wasActive = false;
+    HandGestures::ControllerRay ctrlL{};
+    HandGestures::ControllerRay ctrlR{};
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 
     void init(XrInstance instance, XrSession session) {
@@ -151,27 +163,69 @@ struct CinemaActions {
         std::strcpy(ai.actionName, "depth_axis");
         std::strcpy(ai.localizedActionName, "Depth strength");
         if (XR_FAILED(xrCreateAction(set, &ai, &stick))) return;
-        XrPath profile, a, y;
+        ai = {XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        std::strcpy(ai.actionName, "aim_left");
+        std::strcpy(ai.localizedActionName, "Left Aim");
+        xrCreateAction(set, &ai, &aimL);
+        std::strcpy(ai.actionName, "aim_right");
+        std::strcpy(ai.localizedActionName, "Right Aim");
+        xrCreateAction(set, &ai, &aimR);
+        ai = {XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+        std::strcpy(ai.actionName, "trigger_left");
+        std::strcpy(ai.localizedActionName, "Left Trigger");
+        xrCreateAction(set, &ai, &trigL);
+        std::strcpy(ai.actionName, "trigger_right");
+        std::strcpy(ai.localizedActionName, "Right Trigger");
+        xrCreateAction(set, &ai, &trigR);
+
+        XrPath profile, a, y, pAimL, pAimR, pTrigL, pTrigR;
         if (XR_FAILED(xrStringToPath(instance, "/interaction_profiles/oculus/touch_controller", &profile)) ||
             XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/a/click", &a)) ||
-            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/thumbstick/y", &y))) return;
-        XrActionSuggestedBinding bindings[] = {{toggle, a}, {stick, y}};
+            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/thumbstick/y", &y)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/left/input/aim/pose", &pAimL)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/aim/pose", &pAimR)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/left/input/trigger/value", &pTrigL)) ||
+            XR_FAILED(xrStringToPath(instance, "/user/hand/right/input/trigger/value", &pTrigR))) return;
+        XrActionSuggestedBinding bindings[] = {
+            {toggle, a}, {stick, y},
+            {aimL, pAimL}, {aimR, pAimR},
+            {trigL, pTrigL}, {trigR, pTrigR},
+        };
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = profile;
-        sb.countSuggestedBindings = 2;
+        sb.countSuggestedBindings = 6;
         sb.suggestedBindings = bindings;
         if (XR_FAILED(xrSuggestInteractionProfileBindings(instance, &sb))) return;
         XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         attach.countActionSets = 1;
         attach.actionSets = &set;
         enabled = XR_SUCCEEDED(xrAttachSessionActionSets(session, &attach));
-        if (!enabled) LOGE("Cinema controller bindings unavailable");
+        if (enabled) {
+            XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+            sci.poseInActionSpace = {{0, 0, 0, 1}, {0, 0, 0}};
+            sci.action = aimL;
+            xrCreateActionSpace(session, &sci, &aimSpaceL);
+            sci.action = aimR;
+            xrCreateActionSpace(session, &sci, &aimSpaceR);
+        } else {
+            LOGE("Cinema controller bindings unavailable");
+        }
     }
 
-    void tick(XrSession session, bool focused) {
+    void close() {
+        if (aimSpaceL != XR_NULL_HANDLE) { xrDestroySpace(aimSpaceL); aimSpaceL = XR_NULL_HANDLE; }
+        if (aimSpaceR != XR_NULL_HANDLE) { xrDestroySpace(aimSpaceR); aimSpaceR = XR_NULL_HANDLE; }
+        if (set != XR_NULL_HANDLE) { xrDestroyActionSet(set); set = XR_NULL_HANDLE; }
+    }
+
+    void tick(XrSession session, XrSpace appSpace, XrTime time, bool focused) {
         auto now = std::chrono::steady_clock::now();
         float dt = std::min(0.05f, std::chrono::duration<float>(now - last).count());
         last = now;
+        ctrlL = {};
+        ctrlR = {};
         if (!enabled || !focused) { wasActive = false; return; }
         XrActiveActionSet active{set, XR_NULL_PATH};
         XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
@@ -199,6 +253,24 @@ struct CinemaActions {
                 while (!gDepthStrength.compare_exchange_weak(previous, cinema::strength(previous + delta))) {}
             }
         }
+        auto pollCtrl = [&](XrSpace aimSpace, XrAction trigAct, HandGestures::ControllerRay& out) {
+            if (aimSpace == XR_NULL_HANDLE || time == 0) return;
+            XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+            if (XR_SUCCEEDED(xrLocateSpace(aimSpace, appSpace, time, &loc)) &&
+                (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+                (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                out.active = true;
+                out.pose = loc.pose;
+                XrActionStateGetInfo tg{XR_TYPE_ACTION_STATE_GET_INFO};
+                tg.action = trigAct;
+                XrActionStateFloat tv{XR_TYPE_ACTION_STATE_FLOAT};
+                if (XR_SUCCEEDED(xrGetActionStateFloat(session, &tg, &tv)) && tv.isActive) {
+                    out.triggerDown = tv.currentState > 0.72f;
+                }
+            }
+        };
+        pollCtrl(aimSpaceL, trigL, ctrlL);
+        pollCtrl(aimSpaceR, trigR, ctrlR);
     }
 };
 
@@ -243,8 +315,8 @@ void runOpenXrLoop() {
         closeEgl(); gVm->DetachCurrentThread(); return;
     }
 
-    // 2. Create GL_TEXTURE_EXTERNAL_OES for ExoPlayer + R8 depth texture + RGBA picker texture
-    GLuint videoTex = 0, depthTex = 0, pickerTex = 0;
+    // 2. Create GL_TEXTURE_EXTERNAL_OES for ExoPlayer + R8 depth + RGBA picker & HUD textures
+    GLuint videoTex = 0, depthTex = 0, pickerTex = 0, hudTex = 0;
     glGenTextures(1, &videoTex);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTex);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -261,6 +333,13 @@ void runOpenXrLoop() {
 
     glGenTextures(1, &pickerTex);
     glBindTexture(GL_TEXTURE_2D, pickerTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(1, &hudTex);
+    glBindTexture(GL_TEXTURE_2D, hudTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -532,7 +611,7 @@ void runOpenXrLoop() {
         if (!gRunning.load()) break;
         if (!sessionRunning) {
             video.tick();
-            actions.tick(session, false);
+            actions.tick(session, appSpace, 0, false);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
@@ -559,6 +638,17 @@ void runOpenXrLoop() {
                 hands.pickerTexReady = true;
             }
         }
+        // Upload latest YouTube VR HUD texture if available
+        {
+            std::unique_lock<std::mutex> lk(gHudMutex, std::try_to_lock);
+            if (lk && gHudDirty && !gHudStaging.empty()) {
+                glBindTexture(GL_TEXTURE_2D, hudTex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gHudW, gHudH, 0, GL_RGBA, GL_UNSIGNED_BYTE, gHudStaging.data());
+                gHudDirty = false;
+                hands.hudTexReady = true;
+            }
+        }
 
         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState frameState{XR_TYPE_FRAME_STATE};
@@ -566,8 +656,8 @@ void runOpenXrLoop() {
 
         XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
         if (XR_FAILED(xrBeginFrame(session, &beginInfo))) continue;
-        actions.tick(session, focused);
-        hands.tick(env, appSpace, frameState.predictedDisplayTime, focused);
+        actions.tick(session, appSpace, frameState.predictedDisplayTime, focused);
+        hands.tick(env, appSpace, frameState.predictedDisplayTime, focused, actions.ctrlL, actions.ctrlR);
         const bool newFrame = video.tick();
         sampler.tick(video, newFrame);
 
@@ -634,7 +724,7 @@ void runOpenXrLoop() {
 
                 glBindVertexArray(vao);
                 if (video.ready) glDrawArrays(GL_TRIANGLE_STRIP, 0, cinema::kVertexCount);
-                hands.render(mvp.m, gScreenDist.load(), gScreenWidth.load(), gMode3d.load(), strength, pickerTex);
+                hands.render(mvp.m, gScreenDist.load(), gScreenWidth.load(), pickerTex, hudTex);
                 glFlush();
 
                 XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -670,7 +760,7 @@ void runOpenXrLoop() {
     for (auto sc : swapchains) xrDestroySwapchain(sc);
     xrDestroySpace(appSpace);
     xrDestroySession(session);
-    if (actions.set != XR_NULL_HANDLE) xrDestroyActionSet(actions.set);
+    actions.close();
     xrDestroyInstance(instance);
     glDeleteFramebuffers(1, &fbo);
     glDeleteVertexArrays(1, &vao);
@@ -679,6 +769,7 @@ void runOpenXrLoop() {
     glDeleteTextures(1, &videoTex);
     glDeleteTextures(1, &depthTex);
     glDeleteTextures(1, &pickerTex);
+    glDeleteTextures(1, &hudTex);
     closeEgl();
     gVm->DetachCurrentThread();
 }
@@ -770,6 +861,35 @@ Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadPickerRgba(
 JNIEXPORT void JNICALL
 Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeSetPickerVisible(JNIEnv*, jobject, jboolean visible) {
     gPickerVisible.store(visible == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeUploadHudRgba(
+    JNIEnv* env, jobject, jint width, jint height, jbyteArray rgba) {
+    if (!rgba || width <= 0 || height <= 0 || width > 2048 || height > 1024) return;
+    jsize len = env->GetArrayLength(rgba);
+    if (static_cast<int64_t>(width) * height * 4 != len) return;
+    std::lock_guard<std::mutex> lk(gHudMutex);
+    gHudW = width;
+    gHudH = height;
+    gHudStaging.resize(static_cast<size_t>(len));
+    env->GetByteArrayRegion(rgba, 0, len, reinterpret_cast<jbyte*>(gHudStaging.data()));
+    gHudDirty = true;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeIsHudVisible(JNIEnv*, jobject) {
+    return gHudVisible.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeIsPickerVisible(JNIEnv*, jobject) {
+    return gPickerVisible.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_magic76_ai3dtube_xr_NativeXrBridge_nativeGetScreenWidth(JNIEnv*, jobject) {
+    return gScreenWidth.load();
 }
 
 JNIEXPORT void JNICALL

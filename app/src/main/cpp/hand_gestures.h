@@ -1,9 +1,11 @@
 #pragma once
 // Included by native_bridge.cpp inside its anonymous namespace.
-// Quest 3 Visible 3D Hands + Laser-Clickable 3D VR Control Button Dock!
-// NO free-air pinch triggers (prevents accidental pauses/toggles).
-// Point either hand's laser ray at a button below the screen and pinch to click:
-//   [0] Play/Pause   [1] -10s   [2] +10s   [3] 3D/2D   [4] 3D-   [5] 3D+   [6] Flat/Curved
+// YouTube VR-style Quest 3 UI/UX Engine:
+//  - Unified Hand Tracking (Meta official pinch only, NO distance fallback) + Quest Touch Controller Trigger
+//  - Single Dominant Laser Ray (prevents resting off-hand from stealing focus or mis-triggering)
+//  - Press-and-Release confirmation (highlight on down, trigger on release over same target)
+//  - 0.55s anti-misclick guard when opening the 3D Video Picker Wall
+//  - 3.5s auto-hide sleek YouTube HUD with clickable red seek bar & crisp Chinese/icon labels
 
 static const char* kHandVertexShader = R"GLSL(#version 300 es
 precision highp float;
@@ -25,7 +27,7 @@ void main() {
 }
 )GLSL";
 
-static const char* kPickerVertexShader = R"GLSL(#version 300 es
+static const char* kUiQuadVertexShader = R"GLSL(#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
@@ -37,7 +39,7 @@ void main() {
 }
 )GLSL";
 
-static const char* kPickerFragmentShader = R"GLSL(#version 300 es
+static const char* kUiQuadFragmentShader = R"GLSL(#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uTex;
@@ -63,8 +65,22 @@ struct HandGestures {
     static constexpr int kActionOpenPicker = 5;
     static constexpr int kActionPickTabBase = 20;
     static constexpr int kActionPickVideoBase = 30;
-    static constexpr int kNumButtons = 10;
-    static constexpr int kNumPickerZones = 11; // 0..3 tabs, 4 close, 5..10 videos
+    static constexpr int kActionSeekPercentBase = 100;
+
+    static constexpr int kNumHudBtns = 10;
+    static constexpr int kNumPickerZones = 11; // 0..3 tabs, 4 close, 5..10 video cards
+
+    enum TargetType { kNone = 0, kHudBtn = 1, kSeekBar = 2, kPickerZone = 3 };
+
+    struct ControllerRay {
+        bool active = false;
+        XrPosef pose{};
+        bool triggerDown = false;
+    };
+
+    struct PanelRect {
+        float x0, y0, x1, y1, z;
+    };
 
     PFN_xrCreateHandTrackerEXT createTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT destroyTracker = nullptr;
@@ -76,67 +92,74 @@ struct HandGestures {
 
     GLuint prog = 0, vao = 0, vbo = 0;
     GLint locMvp = -1, locColor = -1, locPointSize = -1;
-    GLuint pickerProg = 0, pickerVao = 0, pickerVbo = 0;
-    GLint locPickerMvp = -1, locPickerTex = -1;
+    GLuint uiProg = 0, uiVao = 0, uiVbo = 0;
+    GLint locUiMvp = -1, locUiTex = -1;
     bool pickerTexReady = false;
+    bool hudTexReady = false;
 
-    struct HandVisual {
+    struct HandSkeleton {
         bool active = false;
         bool pinching = false;
-        bool prevPinching = false;
-        XrVector3f joints[XR_HAND_JOINT_COUNT_EXT]{};
-        bool jointValid[XR_HAND_JOINT_COUNT_EXT]{};
         bool aimValid = false;
         XrPosef aimPose{};
+        XrVector3f joints[XR_HAND_JOINT_COUNT_EXT]{};
+        bool jointValid[XR_HAND_JOINT_COUNT_EXT]{};
+    };
+    HandSkeleton leftHand{};
+    HandSkeleton rightHand{};
+
+    // Single dominant pointer state (YouTube VR / Horizon OS style)
+    struct DominantPointer {
+        bool active = false;
+        bool pressing = false;
+        bool prevPressing = false;
+        XrPosef pose{};
         bool hitValid = false;
         XrVector3f hitPos{};
-        int hoveredBtn = -1;
-        int lastHoveredBtn = -1;
-        int hoveredPickerZone = -1;
-        int lastHoveredPickerZone = -1;
+        TargetType hoveredType = kNone;
+        int hoveredIdx = -1;
+        float hoveredSeekFrac = 0.0f;
+        TargetType lastHoveredType = kNone;
+        int lastHoveredIdx = -1;
         std::chrono::steady_clock::time_point lastHoverTime{};
-    };
-    HandVisual leftVis;
-    HandVisual rightVis;
-    std::chrono::steady_clock::time_point lastClickTime{};
-    int lastClickedBtn = -1;
 
-    struct BtnRect {
-        float x0, y0, x1, y1, z;
+        // Press-and-release lock
+        TargetType pressedType = kNone;
+        int pressedIdx = -1;
+        float pressedSeekFrac = 0.0f;
     };
+    DominantPointer ptr{};
 
-    void computeButtons(float screenDist, float screenWidth, BtnRect out[kNumButtons]) const {
+    std::chrono::steady_clock::time_point lastActivityTime = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point pickerOpenedTime{};
+    std::chrono::steady_clock::time_point lastTriggerTime{};
+    bool hudVisible = true;
+
+    PanelRect hudPanelRect(float screenDist, float screenWidth) const {
         const float halfH = screenWidth * 0.5f * (9.0f / 16.0f);
-        const float btnW = 0.28f;
-        const float btnH = 0.17f;
-        const float gapX = 0.045f;
-        const float gapY = 0.045f;
-        const float z = -screenDist + 0.08f;
-        // Always stay cleanly below the bottom edge of the screen (-halfH) as the screen grows
-        const float row1Y = -halfH - btnH - 0.14f;
-        const float row2Y = row1Y - btnH - gapY;
-
-        // Row 1 (5 buttons): Play/Pause, -10s, +10s, Screen-, Screen+
-        const float r1W = 5 * btnW + 4 * gapX;
-        const float r1X = -r1W * 0.5f;
-        for (int i = 0; i < 5; ++i) {
-            const float x0 = r1X + i * (btnW + gapX);
-            out[i] = { x0, row1Y, x0 + btnW, row1Y + btnH, z };
-        }
-        // Row 2 (5 buttons): 3D/2D, 3D-, 3D+, Quality(1080p/2K/4K), Video Picker Wall
-        const float r2W = 5 * btnW + 4 * gapX;
-        const float r2X = -r2W * 0.5f;
-        for (int i = 0; i < 5; ++i) {
-            const float x0 = r2X + i * (btnW + gapX);
-            out[5 + i] = { x0, row2Y, x0 + btnW, row2Y + btnH, z };
-        }
+        const float hudW = 2.30f;
+        const float hudH = 0.575f; // 4:1 matching 1024x256
+        const float z = -screenDist + 0.14f;
+        const float y1 = -halfH - 0.10f;
+        return { -hudW * 0.5f, y1 - hudH, hudW * 0.5f, y1, z };
     }
 
-    BtnRect pickerPanelRect(float screenDist) const {
+    PanelRect pickerPanelRect(float screenDist) const {
         return { -1.32f, -0.76f, 1.32f, 0.89f, -screenDist + 0.45f };
     }
 
-    void pickerZoneRect(const BtnRect& panel, int zone, float& x0, float& y0, float& x1, float& y1) const {
+    void hudButtonRect(const PanelRect& hud, int idx, float& x0, float& y0, float& x1, float& y1) const {
+        const float u0 = 0.015f + idx * 0.0975f;
+        const float u1 = u0 + 0.0915f;
+        const float pw = hud.x1 - hud.x0;
+        const float ph = hud.y1 - hud.y0;
+        x0 = hud.x0 + u0 * pw;
+        x1 = hud.x0 + u1 * pw;
+        y1 = hud.y1 - 0.46f * ph;
+        y0 = hud.y1 - 0.90f * ph;
+    }
+
+    void pickerZoneRect(const PanelRect& panel, int zone, float& x0, float& y0, float& x1, float& y1) const {
         static constexpr float tabX0[4] = { 0.02f, 0.21f, 0.40f, 0.59f };
         static constexpr float tabX1[4] = { 0.20f, 0.39f, 0.58f, 0.77f };
         static constexpr float colX0[3] = { 0.02f, 0.345f, 0.67f };
@@ -174,26 +197,26 @@ struct HandGestures {
         glGenVertexArrays(1, &vao);
         glGenBuffers(1, &vbo);
 
-        GLuint pvs = compileShader(GL_VERTEX_SHADER, kPickerVertexShader);
-        GLuint pfs = compileShader(GL_FRAGMENT_SHADER, kPickerFragmentShader);
-        pickerProg = glCreateProgram();
-        glAttachShader(pickerProg, pvs);
-        glAttachShader(pickerProg, pfs);
-        glLinkProgram(pickerProg);
-        glDeleteShader(pvs);
-        glDeleteShader(pfs);
-        locPickerMvp = glGetUniformLocation(pickerProg, "uMvp");
-        locPickerTex = glGetUniformLocation(pickerProg, "uTex");
-        glGenVertexArrays(1, &pickerVao);
-        glGenBuffers(1, &pickerVbo);
+        GLuint uvs = compileShader(GL_VERTEX_SHADER, kUiQuadVertexShader);
+        GLuint ufs = compileShader(GL_FRAGMENT_SHADER, kUiQuadFragmentShader);
+        uiProg = glCreateProgram();
+        glAttachShader(uiProg, uvs);
+        glAttachShader(uiProg, ufs);
+        glLinkProgram(uiProg);
+        glDeleteShader(uvs);
+        glDeleteShader(ufs);
+        locUiMvp = glGetUniformLocation(uiProg, "uMvp");
+        locUiTex = glGetUniformLocation(uiProg, "uTex");
+        glGenVertexArrays(1, &uiVao);
+        glGenBuffers(1, &uiVbo);
 
-        if (!hasExt) return;
         if (gBridge) {
             jclass cls = env->GetObjectClass(gBridge);
             onGestureMethod = env->GetMethodID(cls, "onNativeGestureAction", "(I)V");
             env->DeleteLocalRef(cls);
             clearJavaException(env, "gesture callback lookup");
         }
+        if (!hasExt) return;
         xrGetInstanceProcAddr(instance, "xrCreateHandTrackerEXT",
                               reinterpret_cast<PFN_xrVoidFunction*>(&createTracker));
         xrGetInstanceProcAddr(instance, "xrDestroyHandTrackerEXT",
@@ -209,7 +232,7 @@ struct HandGestures {
         ci.hand = XR_HAND_RIGHT_EXT;
         createTracker(session, &ci, &rightTracker);
         enabled = (leftTracker != XR_NULL_HANDLE || rightTracker != XR_NULL_HANDLE);
-        if (enabled) LOGI("Quest Hand Tracking + 3D Button Dock enabled (L=%d R=%d)", leftTracker != XR_NULL_HANDLE, rightTracker != XR_NULL_HANDLE);
+        if (enabled) LOGI("YouTube VR UI/UX Engine enabled (Hands L=%d R=%d + Controllers)", leftTracker != XR_NULL_HANDLE, rightTracker != XR_NULL_HANDLE);
     }
 
     void dispatchAction(JNIEnv* env, int action) {
@@ -218,225 +241,289 @@ struct HandGestures {
         clearJavaException(env, "gesture action dispatch");
     }
 
-    void triggerButton(JNIEnv* env, int btnIdx) {
+    void executeTarget(JNIEnv* env, TargetType type, int idx, float seekFrac) {
         const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<float>(now - lastClickTime).count() < 0.25f) return;
-        lastClickTime = now;
-        lastClickedBtn = btnIdx;
-        switch (btnIdx) {
-            case 0:
-                LOGI("3D Button: Play/Pause");
-                dispatchAction(env, kActionPlayPause);
-                break;
-            case 1:
-                LOGI("3D Button: Rewind -10s");
-                dispatchAction(env, kActionRewind10s);
-                break;
-            case 2:
-                LOGI("3D Button: Forward +10s");
-                dispatchAction(env, kActionForward10s);
-                break;
-            case 3: {
-                const float nextW = std::clamp(gScreenWidth.load() - 0.45f, 2.0f, 6.2f);
-                gScreenWidth.store(nextW);
-                LOGI("3D Button: Screen- -> %.2fm", nextW);
-                break;
-            }
-            case 4: {
-                const float nextW = std::clamp(gScreenWidth.load() + 0.45f, 2.0f, 6.2f);
-                gScreenWidth.store(nextW);
-                LOGI("3D Button: Screen+ -> %.2fm", nextW);
-                break;
-            }
-            case 5: {
-                const bool next = !gMode3d.load();
-                gMode3d.store(next);
-                LOGI("3D Button: 3D/2D -> %d", next ? 1 : 0);
-                break;
-            }
-            case 6: {
-                const float next = std::clamp(gDepthStrength.load() - 0.004f, 0.0f, 0.032f);
-                gDepthStrength.store(next);
-                LOGI("3D Button: Depth- -> %.4f", next);
-                break;
-            }
-            case 7: {
-                const float next = std::clamp(gDepthStrength.load() + 0.004f, 0.0f, 0.032f);
-                gDepthStrength.store(next);
-                LOGI("3D Button: Depth+ -> %.4f", next);
-                break;
-            }
-            case 8:
-                LOGI("3D Button: Cycle Quality (1080p/2K/4K)");
-                dispatchAction(env, kActionCycleQuality);
-                break;
-            case 9: {
-                const bool next = !gPickerVisible.load();
-                gPickerVisible.store(next);
-                LOGI("3D Button: Toggle Video Picker -> %d", next ? 1 : 0);
-                if (next) dispatchAction(env, kActionOpenPicker);
-                break;
-            }
-        }
-    }
+        if (std::chrono::duration<float>(now - lastTriggerTime).count() < 0.20f) return;
+        lastTriggerTime = now;
+        lastActivityTime = now;
 
-    void triggerPickerZone(JNIEnv* env, int zone) {
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<float>(now - lastClickTime).count() < 0.28f) return;
-        lastClickTime = now;
-        if (zone >= 0 && zone < 4) {
-            LOGI("VR Picker Tab %d", zone);
-            dispatchAction(env, kActionPickTabBase + zone);
-        } else if (zone == 4) {
-            LOGI("VR Picker Close");
-            gPickerVisible.store(false);
-        } else if (zone >= 5 && zone < 11) {
-            const int card = zone - 5;
-            LOGI("VR Picker Play Card %d", card);
-            gPickerVisible.store(false);
-            dispatchAction(env, kActionPickVideoBase + card);
-        }
-    }
-
-    void pollHand(JNIEnv* env, XrHandTrackerEXT tracker, XrSpace space, XrTime time, const BtnRect btns[kNumButtons], bool isRight) {
-        HandVisual& vis = isRight ? rightVis : leftVis;
-        vis.active = false;
-        vis.aimValid = false;
-        vis.hitValid = false;
-        vis.hoveredBtn = -1;
-        vis.hoveredPickerZone = -1;
-        if (tracker == XR_NULL_HANDLE) {
-            vis.pinching = false;
-            vis.prevPinching = false;
+        if (type == kSeekBar) {
+            const int pct = std::clamp(static_cast<int>(std::round(seekFrac * 100.0f)), 0, 100);
+            LOGI("HUD Seek Bar -> %d%%", pct);
+            dispatchAction(env, kActionSeekPercentBase + pct);
             return;
         }
+        if (type == kPickerZone) {
+            if (idx >= 0 && idx < 4) {
+                LOGI("VR Picker Tab %d", idx);
+                dispatchAction(env, kActionPickTabBase + idx);
+            } else if (idx == 4) {
+                LOGI("VR Picker Close");
+                gPickerVisible.store(false);
+            } else if (idx >= 5 && idx < 11) {
+                const int card = idx - 5;
+                LOGI("VR Picker Play Card %d", card);
+                gPickerVisible.store(false);
+                dispatchAction(env, kActionPickVideoBase + card);
+            }
+            return;
+        }
+        if (type == kHudBtn) {
+            switch (idx) {
+                case 0: LOGI("HUD: Play/Pause"); dispatchAction(env, kActionPlayPause); break;
+                case 1: LOGI("HUD: Rewind -10s"); dispatchAction(env, kActionRewind10s); break;
+                case 2: LOGI("HUD: Forward +10s"); dispatchAction(env, kActionForward10s); break;
+                case 3: {
+                    const float w = std::clamp(gScreenWidth.load() - 0.45f, 2.0f, 6.2f);
+                    gScreenWidth.store(w);
+                    LOGI("HUD: Screen- -> %.2fm", w);
+                    break;
+                }
+                case 4: {
+                    const float w = std::clamp(gScreenWidth.load() + 0.45f, 2.0f, 6.2f);
+                    gScreenWidth.store(w);
+                    LOGI("HUD: Screen+ -> %.2fm", w);
+                    break;
+                }
+                case 5: {
+                    const bool next = !gMode3d.load();
+                    gMode3d.store(next);
+                    LOGI("HUD: 3D/2D -> %d", next ? 1 : 0);
+                    break;
+                }
+                case 6: {
+                    const float d = std::clamp(gDepthStrength.load() - 0.004f, 0.0f, 0.032f);
+                    gDepthStrength.store(d);
+                    LOGI("HUD: Depth- -> %.4f", d);
+                    break;
+                }
+                case 7: {
+                    const float d = std::clamp(gDepthStrength.load() + 0.004f, 0.0f, 0.032f);
+                    gDepthStrength.store(d);
+                    LOGI("HUD: Depth+ -> %.4f", d);
+                    break;
+                }
+                case 8:
+                    LOGI("HUD: Cycle Quality");
+                    dispatchAction(env, kActionCycleQuality);
+                    break;
+                case 9: {
+                    const bool next = !gPickerVisible.load();
+                    gPickerVisible.store(next);
+                    if (next) {
+                        pickerOpenedTime = now;
+                        dispatchAction(env, kActionOpenPicker);
+                    }
+                    LOGI("HUD: Toggle Video Picker -> %d", next ? 1 : 0);
+                    break;
+                }
+            }
+        }
+    }
+
+    void pollHandSkeleton(XrHandTrackerEXT tracker, XrSpace space, XrTime time, HandSkeleton& out) {
+        out.active = false;
+        out.aimValid = false;
+        out.pinching = false;
+        if (tracker == XR_NULL_HANDLE || !locateJoints) return;
 
         XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
         li.baseSpace = space;
         li.time = time;
-
         XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
         XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
         XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
         locs.next = &aim;
         locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locs.jointLocations = joints;
+        if (XR_FAILED(locateJoints(tracker, &li, &locs)) || !locs.isActive) return;
 
-        if (XR_FAILED(locateJoints(tracker, &li, &locs)) || !locs.isActive) {
-            vis.pinching = false;
-            vis.prevPinching = false;
-            return;
-        }
-
-        vis.active = true;
+        out.active = true;
         for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i) {
-            vis.jointValid[i] = (joints[i].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
-            vis.joints[i] = joints[i].pose.position;
+            out.jointValid[i] = (joints[i].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+            out.joints[i] = joints[i].pose.position;
+        }
+        // Strictly trust Meta official aim + index pinch bit (eliminates resting-hand ghost clicks!)
+        out.aimValid = (aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0;
+        out.aimPose = aim.aimPose;
+        out.pinching = out.aimValid &&
+            (((aim.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0) || aim.pinchStrengthIndex > 0.78f);
+    }
+
+    static bool rayForward(const XrPosef& pose, float& fx, float& fy, float& fz) {
+        const auto& q = pose.orientation;
+        fx = -2.0f * (q.x * q.z + q.w * q.y);
+        fy = -2.0f * (q.y * q.z - q.w * q.x);
+        fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+        return fz < -0.25f; // Must be intentionally pointed forward toward the cinema
+    }
+
+    void tick(JNIEnv* env, XrSpace space, XrTime time, bool focused,
+              const ControllerRay& ctrlL, const ControllerRay& ctrlR) {
+        if (!focused) return;
+        const auto now = std::chrono::steady_clock::now();
+
+        if (enabled) {
+            pollHandSkeleton(leftTracker, space, time, leftHand);
+            pollHandSkeleton(rightTracker, space, time, rightHand);
         }
 
-        const bool validAim = (aim.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0;
-        vis.aimValid = validAim;
-        vis.aimPose = aim.aimPose;
+        // Select ONE single dominant pointer: controllers first, then hands (right preferred unless left is pinching)
+        struct Candidate { bool ok; XrPosef pose; bool down; };
+        Candidate chosen{false, {}, false};
+        float fx = 0, fy = 0, fz = 0;
 
-        // Ray-plane intersection: if Picker Wall is open, test picker plane first; else test button dock
+        auto tryCandidate = [&](bool active, const XrPosef& pose, bool down) {
+            if (!active) return;
+            float tfx, tfy, tfz;
+            if (!rayForward(pose, tfx, tfy, tfz)) return;
+            if (!chosen.ok || (down && !chosen.down)) {
+                chosen = { true, pose, down };
+            }
+        };
+        if (ctrlR.active || ctrlL.active) {
+            tryCandidate(ctrlR.active, ctrlR.pose, ctrlR.triggerDown);
+            tryCandidate(ctrlL.active, ctrlL.pose, ctrlL.triggerDown);
+        } else {
+            tryCandidate(rightHand.aimValid, rightHand.aimPose, rightHand.pinching);
+            tryCandidate(leftHand.aimValid, leftHand.aimPose, leftHand.pinching);
+        }
+
+        ptr.active = chosen.ok;
+        ptr.pose = chosen.pose;
+        ptr.pressing = chosen.down;
+        ptr.hitValid = false;
+        ptr.hoveredType = kNone;
+        ptr.hoveredIdx = -1;
+
+        const float screenDist = gScreenDist.load();
+        const float screenWidth = gScreenWidth.load();
         const bool pickerOpen = gPickerVisible.load();
-        const BtnRect panel = pickerPanelRect(gScreenDist.load());
-        if (validAim) {
-            const auto& q = aim.aimPose.orientation;
-            const auto& p = aim.aimPose.position;
-            const float fx = -2.0f * (q.x * q.z + q.w * q.y);
-            const float fy = -2.0f * (q.y * q.z - q.w * q.x);
-            const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
-            if (fz < -0.1f) {
-                if (pickerOpen) {
-                    const float pt = (panel.z - p.z) / fz;
-                    if (pt > 0.2f && pt < 8.0f) {
-                        const float hx = p.x + fx * pt;
-                        const float hy = p.y + fy * pt;
-                        vis.hitValid = true;
-                        vis.hitPos = { hx, hy, panel.z + 0.01f };
+        const PanelRect hud = hudPanelRect(screenDist, screenWidth);
+        const PanelRect panel = pickerPanelRect(screenDist);
+
+        // Wake HUD if user actively points forward at screen/HUD area or presses trigger/pinch
+        if (ptr.active && rayForward(ptr.pose, fx, fy, fz)) {
+            const auto& p = ptr.pose.position;
+            const float st = (-screenDist - p.z) / fz;
+            if (st > 0.2f && st < 9.0f) {
+                const float sx = p.x + fx * st;
+                const float sy = p.y + fy * st;
+                const float halfW = screenWidth * 0.55f;
+                const float halfH = screenWidth * 0.5f * (9.0f / 16.0f) + 0.95f;
+                if (std::abs(sx) <= halfW && std::abs(sy) <= halfH) {
+                    // Wake HUD whenever user aims below screen center (toward HUD) or while pressing
+                    if (sy < 0.05f || ptr.pressing) {
+                        lastActivityTime = now;
+                    }
+                }
+            }
+        }
+
+        hudVisible = pickerOpen || !gIsPlaying.load() ||
+            (std::chrono::duration<float>(now - lastActivityTime).count() < 3.5f);
+        gHudVisible.store(hudVisible);
+
+        if (ptr.active && rayForward(ptr.pose, fx, fy, fz)) {
+            const auto& p = ptr.pose.position;
+            // 1. If Picker Wall is open, hit-test Picker first
+            if (pickerOpen) {
+                const float pt = (panel.z - p.z) / fz;
+                if (pt > 0.2f && pt < 8.0f) {
+                    const float hx = p.x + fx * pt;
+                    const float hy = p.y + fy * pt;
+                    if (hx >= panel.x0 && hx <= panel.x1 && hy >= panel.y0 && hy <= panel.y1) {
+                        ptr.hitValid = true;
+                        ptr.hitPos = { hx, hy, panel.z + 0.01f };
                         for (int z = 0; z < kNumPickerZones; ++z) {
                             float zx0, zy0, zx1, zy1;
                             pickerZoneRect(panel, z, zx0, zy0, zx1, zy1);
                             if (hx >= zx0 && hx <= zx1 && hy >= zy0 && hy <= zy1) {
-                                vis.hoveredPickerZone = z;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (vis.hoveredPickerZone < 0) {
-                    const float t = (btns[0].z - p.z) / fz;
-                    if (t > 0.2f && t < 8.0f) {
-                        const float hx = p.x + fx * t;
-                        const float hy = p.y + fy * t;
-                        if (!pickerOpen) {
-                            vis.hitValid = true;
-                            vis.hitPos = { hx, hy, btns[0].z + 0.01f };
-                        }
-                        constexpr float kHitPad = 0.025f;
-                        for (int i = 0; i < kNumButtons; ++i) {
-                            if (hx >= btns[i].x0 - kHitPad && hx <= btns[i].x1 + kHitPad &&
-                                hy >= btns[i].y0 - kHitPad && hy <= btns[i].y1 + kHitPad) {
-                                vis.hoveredBtn = i;
-                                vis.hitValid = true;
-                                vis.hitPos = { hx, hy, btns[0].z + 0.01f };
+                                ptr.hoveredType = kPickerZone;
+                                ptr.hoveredIdx = z;
                                 break;
                             }
                         }
                     }
                 }
             }
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (vis.hoveredPickerZone >= 0) {
-            vis.lastHoveredPickerZone = vis.hoveredPickerZone;
-            vis.lastHoveredBtn = -1;
-            vis.lastHoverTime = now;
-        } else if (vis.hoveredBtn >= 0) {
-            vis.lastHoveredBtn = vis.hoveredBtn;
-            vis.lastHoveredPickerZone = -1;
-            vis.lastHoverTime = now;
-        }
-
-        bool isPinch = validAim && ((aim.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0);
-        if (!isPinch && vis.jointValid[5] && vis.jointValid[10]) {
-            const float dx = vis.joints[5].x - vis.joints[10].x;
-            const float dy = vis.joints[5].y - vis.joints[10].y;
-            const float dz = vis.joints[5].z - vis.joints[10].z;
-            if (dx * dx + dy * dy + dz * dz < 0.024f * 0.024f) isPinch = true;
-        }
-        vis.pinching = isPinch;
-
-        // Trigger on rising pinch edge with 220ms hover-sticky grace
-        if (vis.pinching && !vis.prevPinching) {
-            const bool withinGrace = std::chrono::duration<float>(now - vis.lastHoverTime).count() < 0.22f;
-            int targetZone = vis.hoveredPickerZone;
-            if (pickerOpen && targetZone < 0 && vis.lastHoveredPickerZone >= 0 && withinGrace) {
-                targetZone = vis.lastHoveredPickerZone;
-            }
-            if (pickerOpen && targetZone >= 0) {
-                triggerPickerZone(env, targetZone);
-            } else {
-                int targetBtn = vis.hoveredBtn;
-                if (targetBtn < 0 && vis.lastHoveredBtn >= 0 && withinGrace) {
-                    targetBtn = vis.lastHoveredBtn;
-                }
-                if (targetBtn >= 0) {
-                    triggerButton(env, targetBtn);
+            // 2. Hit-test YouTube VR HUD bar (if visible and not hitting Picker)
+            if (hudVisible && ptr.hoveredType == kNone) {
+                const float ht = (hud.z - p.z) / fz;
+                if (ht > 0.2f && ht < 8.0f) {
+                    const float hx = p.x + fx * ht;
+                    const float hy = p.y + fy * ht;
+                    if (!ptr.hitValid) {
+                        ptr.hitValid = true;
+                        ptr.hitPos = { hx, hy, hud.z + 0.01f };
+                    }
+                    const float u = (hx - hud.x0) / (hud.x1 - hud.x0);
+                    const float v = (hud.y1 - hy) / (hud.y1 - hud.y0);
+                    if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                        ptr.hitValid = true;
+                        ptr.hitPos = { hx, hy, hud.z + 0.01f };
+                        lastActivityTime = now;
+                        if (u >= 0.03f && u <= 0.97f && v >= 0.14f && v <= 0.40f) {
+                            ptr.hoveredType = kSeekBar;
+                            ptr.hoveredIdx = 0;
+                            ptr.hoveredSeekFrac = std::clamp((u - 0.03f) / 0.94f, 0.0f, 1.0f);
+                        } else if (v >= 0.42f && v <= 0.94f) {
+                            for (int i = 0; i < kNumHudBtns; ++i) {
+                                const float u0 = 0.015f + i * 0.0975f - 0.004f;
+                                const float u1 = u0 + 0.0915f + 0.008f;
+                                if (u >= u0 && u <= u1) {
+                                    ptr.hoveredType = kHudBtn;
+                                    ptr.hoveredIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        vis.prevPinching = vis.pinching;
-    }
 
-    void tick(JNIEnv* env, XrSpace space, XrTime time, bool focused) {
-        if (!enabled || !focused) return;
-        BtnRect btns[kNumButtons];
-        computeButtons(gScreenDist.load(), gScreenWidth.load(), btns);
-        pollHand(env, leftTracker, space, time, btns, false);
-        pollHand(env, rightTracker, space, time, btns, true);
+        if (ptr.hoveredType != kNone) {
+            ptr.lastHoveredType = ptr.hoveredType;
+            ptr.lastHoveredIdx = ptr.hoveredIdx;
+            ptr.lastHoverTime = now;
+        }
+
+        // Press-and-Release state machine (Zero ghost clicks!)
+        const bool pickerGuarded = pickerOpen &&
+            (std::chrono::duration<float>(now - pickerOpenedTime).count() < 0.55f);
+
+        if (ptr.pressing && !ptr.prevPressing) {
+            // Pinch / Trigger DOWN: lock intended target
+            TargetType t = ptr.hoveredType;
+            int idx = ptr.hoveredIdx;
+            if (t == kNone && ptr.lastHoveredType != kNone &&
+                std::chrono::duration<float>(now - ptr.lastHoverTime).count() < 0.18f) {
+                t = ptr.lastHoveredType;
+                idx = ptr.lastHoveredIdx;
+            }
+            if (t == kPickerZone && pickerGuarded) {
+                t = kNone;
+                idx = -1;
+            }
+            ptr.pressedType = t;
+            ptr.pressedIdx = idx;
+            ptr.pressedSeekFrac = ptr.hoveredSeekFrac;
+        } else if (!ptr.pressing && ptr.prevPressing) {
+            // Pinch / Trigger UP: fire ONLY if released on the SAME locked target!
+            if (ptr.pressedType != kNone) {
+                const bool stillSame = (ptr.hoveredType == ptr.pressedType && ptr.hoveredIdx == ptr.pressedIdx) ||
+                    (ptr.lastHoveredType == ptr.pressedType && ptr.lastHoveredIdx == ptr.pressedIdx &&
+                     std::chrono::duration<float>(now - ptr.lastHoverTime).count() < 0.22f);
+                if (stillSame && !(ptr.pressedType == kPickerZone && pickerGuarded)) {
+                    const float sf = (ptr.hoveredType == kSeekBar) ? ptr.hoveredSeekFrac : ptr.pressedSeekFrac;
+                    executeTarget(env, ptr.pressedType, ptr.pressedIdx, sf);
+                }
+            }
+            ptr.pressedType = kNone;
+            ptr.pressedIdx = -1;
+        }
+        ptr.prevPressing = ptr.pressing;
     }
 
     void drawGeom(const float* mvp, const std::vector<float>& pts, GLenum mode, float r, float g, float b, float a, float ptSize = 1.0f) {
@@ -458,203 +545,127 @@ struct HandGestures {
         drawGeom(mvp, v, GL_TRIANGLES, r, g, b, a);
     }
 
-    void renderButtonIcon(const float* mvp, int idx, const BtnRect& b) {
-        const float cx = (b.x0 + b.x1) * 0.5f;
-        const float cy = (b.y0 + b.y1) * 0.5f;
-        const float z = b.z + 0.008f;
-        const float s = 0.042f;
-        switch (idx) {
-            case 0: // Play triangle / Pause bars
-                if (gIsPlaying.load()) {
-                    drawRect(mvp, cx - s * 0.65f, cy - s, cx - s * 0.2f, cy + s, z, 1, 1, 1, 1);
-                    drawRect(mvp, cx + s * 0.2f, cy - s, cx + s * 0.65f, cy + s, z, 1, 1, 1, 1);
-                } else {
-                    std::vector<float> tri = { cx - s * 0.6f, cy - s, z,  cx + s * 0.9f, cy, z,  cx - s * 0.6f, cy + s, z };
-                    drawGeom(mvp, tri, GL_TRIANGLES, 1, 1, 1, 1);
-                }
-                break;
-            case 1: { // Rewind <<
-                std::vector<float> t = {
-                    cx, cy - s*0.7f, z,  cx - s*0.9f, cy, z,  cx, cy + s*0.7f, z,
-                    cx + s*0.8f, cy - s*0.7f, z,  cx - s*0.1f, cy, z,  cx + s*0.8f, cy + s*0.7f, z
-                };
-                drawGeom(mvp, t, GL_TRIANGLES, 1, 1, 1, 1);
-                break;
-            }
-            case 2: { // Forward >>
-                std::vector<float> t = {
-                    cx - s*0.8f, cy - s*0.7f, z,  cx + s*0.1f, cy, z,  cx - s*0.8f, cy + s*0.7f, z,
-                    cx, cy - s*0.7f, z,  cx + s*0.9f, cy, z,  cx, cy + s*0.7f, z
-                };
-                drawGeom(mvp, t, GL_TRIANGLES, 1, 1, 1, 1);
-                break;
-            }
-            case 3: // Screen Smaller (small box)
-                drawRect(mvp, cx - s*0.65f, cy - s*0.42f, cx + s*0.65f, cy + s*0.42f, z, 1, 1, 1, 1);
-                break;
-            case 4: // Screen Larger (large box)
-                drawRect(mvp, cx - s*1.15f, cy - s*0.72f, cx + s*1.15f, cy + s*0.72f, z, 1, 1, 1, 1);
-                break;
-            case 5: { // 3D stereo glasses icon
-                drawRect(mvp, cx - s*1.1f, cy - s*0.55f, cx - s*0.15f, cy + s*0.55f, z, 1, 1, 1, 1);
-                drawRect(mvp, cx + s*0.15f, cy - s*0.55f, cx + s*1.1f, cy + s*0.55f, z, 1, 1, 1, 1);
-                break;
-            }
-            case 6: // 3D Minus -
-                drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
-                break;
-            case 7: // 3D Plus +
-                drawRect(mvp, cx - s, cy - s*0.22f, cx + s, cy + s*0.22f, z, 1, 1, 1, 1);
-                drawRect(mvp, cx - s*0.22f, cy - s, cx + s*0.22f, cy + s, z, 1, 1, 1, 1);
-                break;
-            case 8: { // Quality tier bars: 1 bar=1080p, 2 bars=2K, 3 bars=4K
-                const int tier = gQualityTier.load();
-                drawRect(mvp, cx - s*0.95f, cy - s*0.6f, cx - s*0.45f, cy + s*0.1f, z, 1, 1, 1, 1);
-                if (tier >= 1) drawRect(mvp, cx - s*0.25f, cy - s*0.6f, cx + s*0.25f, cy + s*0.45f, z, 1, 1, 1, 1);
-                if (tier >= 2) drawRect(mvp, cx + s*0.45f, cy - s*0.6f, cx + s*0.95f, cy + s*0.8f, z, 1, 1, 1, 1);
-                break;
-            }
-            case 9: { // Video Picker Wall 2x2 grid icon
-                drawRect(mvp, cx - s*0.85f, cy + s*0.12f, cx - s*0.12f, cy + s*0.75f, z, 1, 1, 1, 1);
-                drawRect(mvp, cx + s*0.12f, cy + s*0.12f, cx + s*0.85f, cy + s*0.75f, z, 1, 1, 1, 1);
-                drawRect(mvp, cx - s*0.85f, cy - s*0.75f, cx - s*0.12f, cy - s*0.12f, z, 1, 1, 1, 1);
-                drawRect(mvp, cx + s*0.12f, cy - s*0.75f, cx + s*0.85f, cy - s*0.12f, z, 1, 1, 1, 1);
-                break;
-            }
-        }
+    void drawBorder(const float* mvp, float x0, float y0, float x1, float y1, float z, float t, float r, float g, float b, float a) {
+        drawRect(mvp, x0, y1 - t, x1, y1, z, r, g, b, a);
+        drawRect(mvp, x0, y0, x1, y0 + t, z, r, g, b, a);
+        drawRect(mvp, x0, y0, x0 + t, y1, z, r, g, b, a);
+        drawRect(mvp, x1 - t, y0, x1, y1, z, r, g, b, a);
     }
 
-    void renderHand(const float* mvp, const HandVisual& vis) {
-        if (!vis.active) return;
-        std::vector<float> bonePts;
-        for (const auto& pair : kHandBones) {
-            const int a = pair[0], b = pair[1];
-            if (vis.jointValid[a] && vis.jointValid[b]) {
-                bonePts.push_back(vis.joints[a].x); bonePts.push_back(vis.joints[a].y); bonePts.push_back(vis.joints[a].z);
-                bonePts.push_back(vis.joints[b].x); bonePts.push_back(vis.joints[b].y); bonePts.push_back(vis.joints[b].z);
-            }
-        }
-        std::vector<float> jointPts;
-        for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i) {
-            if (vis.jointValid[i]) {
-                jointPts.push_back(vis.joints[i].x);
-                jointPts.push_back(vis.joints[i].y);
-                jointPts.push_back(vis.joints[i].z);
-            }
-        }
-
-        glLineWidth(3.0f);
-        if (vis.pinching) {
-            drawGeom(mvp, bonePts, GL_LINES, 0.2f, 1.0f, 0.55f, 1.0f);
-            drawGeom(mvp, jointPts, GL_POINTS, 0.5f, 1.0f, 0.7f, 1.0f, 11.0f);
-        } else {
-            drawGeom(mvp, bonePts, GL_LINES, 0.35f, 0.78f, 1.0f, 0.95f);
-            drawGeom(mvp, jointPts, GL_POINTS, 0.75f, 0.92f, 1.0f, 1.0f, 8.0f);
-        }
-
-        if (vis.aimValid) {
-            const auto& p = vis.aimPose.position;
-            std::vector<float> ray;
-            if (vis.hitValid) {
-                ray = { p.x, p.y, p.z, vis.hitPos.x, vis.hitPos.y, vis.hitPos.z };
-                std::vector<float> dot = { vis.hitPos.x, vis.hitPos.y, vis.hitPos.z };
-                drawGeom(mvp, dot, GL_POINTS, vis.hoveredBtn >= 0 ? 0.2f : 1.0f, 1.0f, vis.hoveredBtn >= 0 ? 0.5f : 1.0f, 1.0f, 16.0f);
-            } else {
-                const auto& q = vis.aimPose.orientation;
-                const float fx = -2.0f * (q.x * q.z + q.w * q.y);
-                const float fy = -2.0f * (q.y * q.z - q.w * q.x);
-                const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
-                ray = { p.x, p.y, p.z, p.x + fx * 2.0f, p.y + fy * 2.0f, p.z + fz * 2.0f };
-            }
-            drawGeom(mvp, ray, GL_LINES, vis.hoveredBtn >= 0 ? 0.2f : 0.45f, vis.hoveredBtn >= 0 ? 1.0f : 0.85f, 1.0f, 0.8f);
-        }
-    }
-
-    void renderPickerWall(const float* mvp, float screenDist, GLuint pickerTex) {
-        if (!gPickerVisible.load() || !pickerTexReady || !pickerProg || !pickerTex) return;
-        const BtnRect p = pickerPanelRect(screenDist);
-        // Top-down Android Canvas -> v=0 at top (p.y1), v=1 at bottom (p.y0)
+    void drawTexturedPanel(const float* mvp, const PanelRect& p, GLuint tex) {
+        if (!uiProg || !tex) return;
         const float quad[] = {
             p.x0, p.y0, p.z,  0.0f, 1.0f,
             p.x1, p.y0, p.z,  1.0f, 1.0f,
             p.x0, p.y1, p.z,  0.0f, 0.0f,
             p.x1, p.y1, p.z,  1.0f, 0.0f,
         };
-        glUseProgram(pickerProg);
-        glUniformMatrix4fv(locPickerMvp, 1, GL_FALSE, mvp);
+        glUseProgram(uiProg);
+        glUniformMatrix4fv(locUiMvp, 1, GL_FALSE, mvp);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, pickerTex);
-        glUniform1i(locPickerTex, 0);
-        glBindVertexArray(pickerVao);
-        glBindBuffer(GL_ARRAY_BUFFER, pickerVbo);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glUniform1i(locUiTex, 0);
+        glBindVertexArray(uiVao);
+        glBindBuffer(GL_ARRAY_BUFFER, uiVbo);
         glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_DYNAMIC_DRAW);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
 
-        // Draw crisp glowing hover border around whichever tab / close / video card is aimed at
-        const int hov = rightVis.hoveredPickerZone >= 0 ? rightVis.hoveredPickerZone : leftVis.hoveredPickerZone;
-        if (hov >= 0) {
-            float x0, y0, x1, y1;
-            pickerZoneRect(p, hov, x0, y0, x1, y1);
-            const float z = p.z + 0.006f;
-            const float t = 0.014f;
-            drawRect(mvp, x0, y1 - t, x1, y1, z, 0.25f, 0.92f, 1.0f, 1.0f);
-            drawRect(mvp, x0, y0, x1, y0 + t, z, 0.25f, 0.92f, 1.0f, 1.0f);
-            drawRect(mvp, x0, y0, x0 + t, y1, z, 0.25f, 0.92f, 1.0f, 1.0f);
-            drawRect(mvp, x1 - t, y0, x1, y1, z, 0.25f, 0.92f, 1.0f, 1.0f);
+    void renderSkeleton(const float* mvp, const HandSkeleton& h) {
+        if (!h.active) return;
+        std::vector<float> bonePts, jointPts;
+        bonePts.reserve(48 * 3);
+        jointPts.reserve(XR_HAND_JOINT_COUNT_EXT * 3);
+        for (const auto& b : kHandBones) {
+            if (h.jointValid[b[0]] && h.jointValid[b[1]]) {
+                bonePts.push_back(h.joints[b[0]].x); bonePts.push_back(h.joints[b[0]].y); bonePts.push_back(h.joints[b[0]].z);
+                bonePts.push_back(h.joints[b[1]].x); bonePts.push_back(h.joints[b[1]].y); bonePts.push_back(h.joints[b[1]].z);
+            }
+        }
+        for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i) {
+            if (h.jointValid[i]) {
+                jointPts.push_back(h.joints[i].x); jointPts.push_back(h.joints[i].y); jointPts.push_back(h.joints[i].z);
+            }
+        }
+        glLineWidth(2.5f);
+        if (h.pinching) {
+            drawGeom(mvp, bonePts, GL_LINES, 0.25f, 1.0f, 0.55f, 0.85f);
+            drawGeom(mvp, jointPts, GL_POINTS, 0.5f, 1.0f, 0.7f, 0.9f, 9.0f);
+        } else {
+            drawGeom(mvp, bonePts, GL_LINES, 0.45f, 0.78f, 1.0f, 0.55f);
+            drawGeom(mvp, jointPts, GL_POINTS, 0.75f, 0.92f, 1.0f, 0.65f, 6.0f);
         }
     }
 
-    void render(const float* mvp, float screenDist, float screenWidth, bool mode3d, float strength, GLuint pickerTex) {
-        BtnRect btns[kNumButtons];
-        computeButtons(screenDist, screenWidth, btns);
+    void render(const float* mvp, float screenDist, float screenWidth, GLuint pickerTex, GLuint hudTex) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-        // 1. Render 10 clickable 3D control buttons (symmetrical 5x2 rows)
-        const auto now = std::chrono::steady_clock::now();
-        const bool flashActive = std::chrono::duration<float>(now - lastClickTime).count() < 0.16f;
-        for (int i = 0; i < kNumButtons; ++i) {
-            const bool hovered = (leftVis.hoveredBtn == i || rightVis.hoveredBtn == i);
-            const bool flashed = flashActive && (lastClickedBtn == i);
-            float r = 0.16f, g = 0.20f, b = 0.28f;
-            if (i == 0) { r = gIsPlaying.load() ? 0.85f : 0.16f; g = gIsPlaying.load() ? 0.55f : 0.72f; b = 0.22f; }
-            else if (i == 3 || i == 4) { r = 0.14f; g = 0.42f; b = 0.48f; } // Screen Size -/+
-            else if (i == 5) { r = mode3d ? 0.20f : 0.28f; g = mode3d ? 0.50f : 0.30f; b = mode3d ? 0.95f : 0.34f; }
-            else if (i == 8) {
-                const int tier = gQualityTier.load();
-                if (tier == 0) { r = 0.16f; g = 0.62f; b = 0.36f; }       // Green = 1080p
-                else if (tier == 1) { r = 0.20f; g = 0.48f; b = 0.92f; }  // Blue = 2K
-                else { r = 0.56f; g = 0.28f; b = 0.88f; }                 // Purple = 4K
-            } else if (i == 9) {
-                r = gPickerVisible.load() ? 0.95f : 0.82f;
-                g = gPickerVisible.load() ? 0.68f : 0.48f;
-                b = 0.14f; // Amber = Video Picker Wall
+        // 1. Sleek YouTube VR bottom HUD (auto-hides after 3.5s)
+        if (hudVisible && hudTexReady && hudTex) {
+            const PanelRect hud = hudPanelRect(screenDist, screenWidth);
+            drawTexturedPanel(mvp, hud, hudTex);
+
+            if (ptr.hoveredType == kHudBtn && ptr.hoveredIdx >= 0) {
+                float x0, y0, x1, y1;
+                hudButtonRect(hud, ptr.hoveredIdx, x0, y0, x1, y1);
+                const bool down = (ptr.pressedType == kHudBtn && ptr.pressedIdx == ptr.hoveredIdx);
+                drawBorder(mvp, x0, y0, x1, y1, hud.z + 0.005f, 0.010f,
+                           down ? 1.0f : 0.30f, down ? 1.0f : 0.90f, 1.0f, 0.95f);
+            } else if (ptr.hoveredType == kSeekBar) {
+                const float sx = hud.x0 + (0.03f + ptr.hoveredSeekFrac * 0.94f) * (hud.x1 - hud.x0);
+                const float sy = hud.y1 - 0.27f * (hud.y1 - hud.y0);
+                drawRect(mvp, sx - 0.015f, sy - 0.045f, sx + 0.015f, sy + 0.045f, hud.z + 0.006f, 1.0f, 1.0f, 1.0f, 0.95f);
             }
-            if (hovered) { r = std::min(1.0f, r + 0.28f); g = std::min(1.0f, g + 0.28f); b = std::min(1.0f, b + 0.28f); }
-            if (flashed) { r = 1.0f; g = 1.0f; b = 1.0f; }
-            drawRect(mvp, btns[i].x0, btns[i].y0, btns[i].x1, btns[i].y1, btns[i].z, r, g, b, 0.95f);
-            renderButtonIcon(mvp, i, btns[i]);
         }
 
-        // 2. Thin depth strength indicator bar directly above Row 1
-        const float barY = btns[0].y1 + 0.03f;
-        const float barH = 0.025f;
-        const float x0 = btns[0].x0;
-        const float xMax = btns[4].x1;
-        drawRect(mvp, x0, barY, xMax, barY + barH, btns[0].z, 0.14f, 0.17f, 0.24f, 0.9f);
-        const float ratio = std::clamp(strength / 0.032f, 0.03f, 1.0f);
-        drawRect(mvp, x0, barY, x0 + (xMax - x0) * ratio, barY + barH, btns[0].z + 0.004f,
-                 mode3d ? 0.23f : 0.5f, mode3d ? 0.62f : 0.5f, mode3d ? 1.0f : 0.52f, 1.0f);
+        // 2. Floating 3D YouTube Video Picker Wall
+        if (gPickerVisible.load() && pickerTexReady && pickerTex) {
+            const PanelRect panel = pickerPanelRect(screenDist);
+            drawTexturedPanel(mvp, panel, pickerTex);
+            if (ptr.hoveredType == kPickerZone && ptr.hoveredIdx >= 0) {
+                float x0, y0, x1, y1;
+                pickerZoneRect(panel, ptr.hoveredIdx, x0, y0, x1, y1);
+                const bool down = (ptr.pressedType == kPickerZone && ptr.pressedIdx == ptr.hoveredIdx);
+                drawBorder(mvp, x0, y0, x1, y1, panel.z + 0.006f, 0.014f,
+                           down ? 1.0f : 0.25f, down ? 1.0f : 0.92f, 1.0f, 1.0f);
+            }
+        }
 
-        // 3. Render floating VR Video Picker Wall if toggled open
-        renderPickerWall(mvp, screenDist, pickerTex);
+        // 3. Render subtle hand skeletons + single dominant laser ray & cursor dot
+        if (enabled && hudVisible) {
+            renderSkeleton(mvp, leftHand);
+            renderSkeleton(mvp, rightHand);
+        }
+        if (ptr.active && (hudVisible || gPickerVisible.load())) {
+            const auto& p = ptr.pose.position;
+            const bool hovering = ptr.hoveredType != kNone;
+            std::vector<float> ray;
+            if (ptr.hitValid) {
+                ray = { p.x, p.y, p.z, ptr.hitPos.x, ptr.hitPos.y, ptr.hitPos.z };
+                std::vector<float> dot = { ptr.hitPos.x, ptr.hitPos.y, ptr.hitPos.z };
+                drawGeom(mvp, dot, GL_POINTS,
+                         ptr.pressing ? 1.0f : (hovering ? 0.25f : 0.9f),
+                         1.0f,
+                         ptr.pressing ? 0.35f : (hovering ? 0.95f : 1.0f),
+                         0.95f, ptr.pressing ? 18.0f : 13.0f);
+            } else {
+                float fx, fy, fz;
+                rayForward(ptr.pose, fx, fy, fz);
+                ray = { p.x, p.y, p.z, p.x + fx * 2.2f, p.y + fy * 2.2f, p.z + fz * 2.2f };
+            }
+            glLineWidth(2.5f);
+            drawGeom(mvp, ray, GL_LINES,
+                     ptr.pressing ? 1.0f : (hovering ? 0.25f : 0.55f),
+                     hovering ? 0.95f : 0.85f,
+                     1.0f, 0.75f);
+        }
 
-        // 4. Render both visible 3D hands + aim rays + cursor dot
-        if (!enabled) return;
-        renderHand(mvp, leftVis);
-        renderHand(mvp, rightVis);
+        glDisable(GL_BLEND);
     }
 
     void close() {
@@ -667,10 +678,11 @@ struct HandGestures {
         if (vbo) { glDeleteBuffers(1, &vbo); vbo = 0; }
         if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
         if (prog) { glDeleteProgram(prog); prog = 0; }
-        if (pickerVbo) { glDeleteBuffers(1, &pickerVbo); pickerVbo = 0; }
-        if (pickerVao) { glDeleteVertexArrays(1, &pickerVao); pickerVao = 0; }
-        if (pickerProg) { glDeleteProgram(pickerProg); pickerProg = 0; }
+        if (uiVbo) { glDeleteBuffers(1, &uiVbo); uiVbo = 0; }
+        if (uiVao) { glDeleteVertexArrays(1, &uiVao); uiVao = 0; }
+        if (uiProg) { glDeleteProgram(uiProg); uiProg = 0; }
         pickerTexReady = false;
+        hudTexReady = false;
         enabled = false;
     }
 };

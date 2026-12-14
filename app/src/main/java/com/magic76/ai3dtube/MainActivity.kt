@@ -21,6 +21,7 @@ import com.magic76.ai3dtube.ui.ControlState
 import com.magic76.ai3dtube.ui.RemoteControlServer
 import com.magic76.ai3dtube.ui.RemotePlaybackState
 import com.magic76.ai3dtube.ui.RemoteSearchResult
+import com.magic76.ai3dtube.ui.VrHudRenderer
 import com.magic76.ai3dtube.ui.VrPickerRenderer
 import com.magic76.ai3dtube.xr.NativeXrBridge
 import kotlinx.coroutines.CoroutineScope
@@ -57,8 +58,48 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var pickerTab = 0
     @Volatile
+    private var currentTitle = "AI 3D Tube"
+    @Volatile
     private var remoteUrlLabel = "http://Quest3:8787"
     private val playHistory = ArrayDeque<YouTubeSearchResult>()
+
+    private fun startHudUpdater() {
+        scope.launch {
+            var lastKey = ""
+            while (true) {
+                val visible = NativeXrBridge.nativeIsHudVisible()
+                if (visible || lastKey.isEmpty()) {
+                    val p = player
+                    val playing = p?.playWhenReady ?: state.isPlaying
+                    val posMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                    val durMs = p?.duration?.takeIf { it > 0L } ?: 0L
+                    val mode3d = NativeXrBridge.nativeGetMode3d()
+                    val depth = NativeXrBridge.nativeGetDepthStrength()
+                    val widthM = NativeXrBridge.nativeGetScreenWidth()
+                    val pickerOpen = NativeXrBridge.nativeIsPickerVisible()
+                    val key = "$currentTitle|$playing|${posMs / 1000L}|${durMs / 1000L}|$mode3d|${(depth * 1000).toInt()}|$qualityTier|${(widthM * 10).toInt()}|$pickerOpen"
+                    if (key != lastKey) {
+                        lastKey = key
+                        val rgba = withContext(Dispatchers.Default) {
+                            VrHudRenderer.renderRgba(
+                                title = currentTitle,
+                                isPlaying = playing,
+                                positionMs = posMs,
+                                durationMs = durMs,
+                                mode3d = mode3d,
+                                depthStrength = depth,
+                                qualityTier = qualityTier,
+                                screenWidthMeters = widthM,
+                                pickerOpen = pickerOpen,
+                            )
+                        }
+                        NativeXrBridge.nativeUploadHudRgba(VrHudRenderer.WIDTH, VrHudRenderer.HEIGHT, rgba)
+                    }
+                }
+                delay(400L)
+            }
+        }
+    }
 
     private fun buildRecommendedList(): List<RemoteSearchResult> {
         val combined = LinkedHashMap<String, YouTubeSearchResult>()
@@ -151,6 +192,15 @@ class MainActivity : AppCompatActivity() {
                             playUrl(chosen.url)
                         }
                     }
+                    in NativeXrBridge.GESTURE_SEEK_PERCENT_BASE..(NativeXrBridge.GESTURE_SEEK_PERCENT_BASE + 100) -> {
+                        val pct = action - NativeXrBridge.GESTURE_SEEK_PERCENT_BASE
+                        val dur = p.duration
+                        if (dur > 0L) {
+                            val targetMs = (dur * pct) / 100L
+                            p.seekTo(targetMs.coerceIn(0L, dur))
+                            Log.i(TAG, "HUD seek bar -> $pct% (${targetMs}ms)")
+                        }
+                    }
                 }
             }
         }
@@ -158,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         startDepthPipeline()
         setupExoPlayer()
         setupRemoteServer()
+        startHudUpdater()
         playUrl(state.currentUrl)
     }
 
@@ -316,6 +367,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val maxH = maxHeightForTier(qualityTier)
                 val resolved = withContext(Dispatchers.IO) { sourceRegistry.resolve(inputUrl, maxH) }
+                currentTitle = resolved.title
                 state = state.copy(currentUrl = inputUrl)
                 startDepthPipeline()
                 player?.apply {

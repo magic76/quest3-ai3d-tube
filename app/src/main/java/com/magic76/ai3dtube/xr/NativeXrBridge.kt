@@ -19,6 +19,10 @@ object NativeXrBridge {
     external fun nativeSetQualityTier(tier: Int)
     external fun nativeUploadPickerRgba(width: Int, height: Int, rgba: ByteArray)
     external fun nativeSetPickerVisible(visible: Boolean)
+    external fun nativeUploadHudRgba(width: Int, height: Int, rgba: ByteArray)
+    external fun nativeIsHudVisible(): Boolean
+    external fun nativeIsPickerVisible(): Boolean
+    external fun nativeGetScreenWidth(): Float
     external fun nativeSetScreenGeometry(distanceMeters: Float, widthMeters: Float)
     external fun nativeNotifyVideoFrameAvailable()
 
@@ -76,6 +80,7 @@ object NativeXrBridge {
     const val GESTURE_OPEN_PICKER = 5
     const val GESTURE_PICK_TAB_BASE = 20
     const val GESTURE_PICK_VIDEO_BASE = 30
+    const val GESTURE_SEEK_PERCENT_BASE = 100
 
     fun interface GestureCallback {
         fun onGestureAction(action: Int)

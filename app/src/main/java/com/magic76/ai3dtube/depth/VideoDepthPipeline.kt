@@ -16,6 +16,7 @@ class VideoDepthPipeline(
 ) : AutoCloseable {
     private val mailbox = RgbaMailbox()
     @Volatile private var closed = false
+    @Volatile private var resetRequested = false
     @Volatile var modelLoaded = false
         private set
     @Volatile var averageInferenceMs = 0f
@@ -35,6 +36,11 @@ class VideoDepthPipeline(
 
     fun offerRgba(rgba: ByteArray, rowStride: Int = 1024, bottomUp: Boolean = true): Boolean =
         offerRgba(ByteBuffer.wrap(rgba), rowStride, bottomUp)
+
+    /** Reset temporal EMA on video switch / seek without recreating the GPU delegate. */
+    fun resetTemporal() {
+        resetRequested = true
+    }
 
     private fun runWorker() {
         var engine: DepthEngine? = null
@@ -57,6 +63,10 @@ class VideoDepthPipeline(
                 val depth = active.estimate(image)
                 check(active.isModelLoaded()) { "Depth inference lost its model" }
                 check(depth.width == 256 && depth.height == 256)
+                if (resetRequested) {
+                    resetRequested = false
+                    ema.reset()
+                }
                 val output = ema.apply(depth.pixels)
                 if (closed) break
                 // Synchronous copy required from receiver; output reused on next inference.

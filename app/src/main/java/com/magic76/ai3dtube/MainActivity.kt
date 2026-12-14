@@ -226,8 +226,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDepthPipeline() {
-        NativeXrBridge.setFrameCallback(null)
-        depthPipeline?.close()
+        if (depthPipeline != null) {
+            depthPipeline?.resetTemporal()
+            return
+        }
         val pipeline = VideoDepthPipeline(applicationContext, NativeXrBridge::nativeUploadDepthMap)
         depthPipeline = pipeline
         // Workstream C delivers top-down RGBA8888 (stride 1024), so bottomUp=false.
@@ -333,7 +335,7 @@ class MainActivity : AppCompatActivity() {
             },
             onSeek = { posMs ->
                 player?.seekTo(posMs.coerceAtLeast(0L))
-                startDepthPipeline()
+                depthPipeline?.resetTemporal()
             },
             onUpdateScreen = { dist, width ->
                 val next = state.copy(
@@ -369,7 +371,7 @@ class MainActivity : AppCompatActivity() {
                 val resolved = withContext(Dispatchers.IO) { sourceRegistry.resolve(inputUrl, maxH) }
                 currentTitle = resolved.title
                 state = state.copy(currentUrl = inputUrl)
-                startDepthPipeline()
+                depthPipeline?.resetTemporal()
                 player?.apply {
                     val audioUrl = resolved.audioStreamUrl
                     if (!audioUrl.isNullOrBlank()) {

@@ -79,6 +79,10 @@ internal class DepthEma(private val width: Int, private val height: Int, private
     private val output = ByteArray(width * height)
     private var initialized = false
 
+    fun reset() {
+        initialized = false
+    }
+
     fun apply(topDown: ByteArray): ByteArray {
         require(topDown.size == history.size)
         for (i in history.indices) {

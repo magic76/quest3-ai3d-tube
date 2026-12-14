@@ -73,7 +73,7 @@ internal fun rgbaToArgb(rgba: ByteArray, argb: IntArray) {
 }
 
 /** Keep fractional EMA state, output R8 in GL texture (bottom row first) order. */
-internal class DepthEma(private val width: Int, private val height: Int, private val alpha: Float = 0.35f) {
+internal class DepthEma(private val width: Int, private val height: Int, private val alpha: Float = 0.55f) {
     init { require(alpha > 0f && alpha <= 1f) }
     private val history = FloatArray(width * height)
     private val output = ByteArray(width * height)

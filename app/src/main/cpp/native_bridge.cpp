@@ -294,6 +294,8 @@ void runOpenXrLoop() {
         XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME
     };
     bool hasHandExt = false;
+    bool hasRefreshRateExt = false;
+    bool hasPerfSettingsExt = false;
     {
         uint32_t extCount = 0;
         if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr)) && extCount > 0) {
@@ -303,11 +305,19 @@ void runOpenXrLoop() {
                 for (const auto& ep : props) {
                     if (std::strcmp(ep.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) hasHT = true;
                     if (std::strcmp(ep.extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME) == 0) hasAim = true;
+                    if (std::strcmp(ep.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) hasRefreshRateExt = true;
+                    if (std::strcmp(ep.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0) hasPerfSettingsExt = true;
                 }
                 if (hasHT && hasAim) {
                     exts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
                     exts.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
                     hasHandExt = true;
+                }
+                if (hasRefreshRateExt) {
+                    exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+                }
+                if (hasPerfSettingsExt) {
+                    exts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
                 }
             }
         }
@@ -368,6 +378,28 @@ void runOpenXrLoop() {
         closeEgl();
         gVm->DetachCurrentThread();
         return;
+    }
+
+    // Request 90Hz display refresh rate (exact 3x integer multiple of 30fps YouTube video -> eliminates 72Hz 3:2 judder)
+    if (hasRefreshRateExt) {
+        PFN_xrRequestDisplayRefreshRateFB reqRate = nullptr;
+        xrGetInstanceProcAddr(instance, "xrRequestDisplayRefreshRateFB",
+                              reinterpret_cast<PFN_xrVoidFunction*>(&reqRate));
+        if (reqRate) {
+            XrResult rr = reqRate(session, 90.0f);
+            LOGI("Requested 90Hz display refresh rate: res=%d", static_cast<int>(rr));
+        }
+    }
+    // Request sustained high CPU/GPU clocks so GPU MiDaS depth inference matches 30fps video smoothly
+    if (hasPerfSettingsExt) {
+        PFN_xrPerfSettingsSetPerformanceLevelEXT setPerf = nullptr;
+        xrGetInstanceProcAddr(instance, "xrPerfSettingsSetPerformanceLevelEXT",
+                              reinterpret_cast<PFN_xrVoidFunction*>(&setPerf));
+        if (setPerf) {
+            XrResult rc = setPerf(session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            XrResult rg = setPerf(session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            LOGI("Requested SUSTAINED_HIGH perf level: cpu=%d gpu=%d", static_cast<int>(rc), static_cast<int>(rg));
+        }
     }
 
     XrReferenceSpaceCreateInfo spaceInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};

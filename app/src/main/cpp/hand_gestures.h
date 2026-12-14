@@ -62,10 +62,13 @@ struct HandGestures {
         bool hitValid = false;
         XrVector3f hitPos{};
         int hoveredBtn = -1;
+        int lastHoveredBtn = -1;
+        std::chrono::steady_clock::time_point lastHoverTime{};
     };
     HandVisual leftVis;
     HandVisual rightVis;
     std::chrono::steady_clock::time_point lastClickTime{};
+    int lastClickedBtn = -1;
 
     struct BtnRect {
         float x0, y0, x1, y1, z;
@@ -73,13 +76,13 @@ struct HandGestures {
 
     void computeButtons(float screenDist, float screenWidth, BtnRect out[kNumButtons]) const {
         const float halfH = screenWidth * 0.5f * (9.0f / 16.0f);
-        const float btnW = 0.25f;
-        const float btnH = 0.15f;
+        const float btnW = 0.28f;
+        const float btnH = 0.17f;
         const float gapX = 0.045f;
         const float gapY = 0.045f;
         const float z = -screenDist + 0.08f;
-        // Clamp dock Y so even on a giant 6m screen the buttons stay comfortably in reach
-        const float row1Y = std::max(-halfH - 0.24f, -1.35f);
+        // Always stay cleanly below the bottom edge of the screen (-halfH) as the screen grows
+        const float row1Y = -halfH - btnH - 0.14f;
         const float row2Y = row1Y - btnH - gapY;
 
         // Row 1 (5 buttons): Play/Pause, -10s, +10s, Screen-, Screen+
@@ -146,8 +149,9 @@ struct HandGestures {
 
     void triggerButton(JNIEnv* env, int btnIdx) {
         const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<float>(now - lastClickTime).count() < 0.35f) return;
+        if (std::chrono::duration<float>(now - lastClickTime).count() < 0.25f) return;
         lastClickTime = now;
+        lastClickedBtn = btnIdx;
         switch (btnIdx) {
             case 0:
                 LOGI("3D Button: Play/Pause");
@@ -251,8 +255,10 @@ struct HandGestures {
                     const float hy = p.y + fy * t;
                     vis.hitValid = true;
                     vis.hitPos = { hx, hy, btns[0].z + 0.01f };
+                    constexpr float kHitPad = 0.025f;
                     for (int i = 0; i < kNumButtons; ++i) {
-                        if (hx >= btns[i].x0 && hx <= btns[i].x1 && hy >= btns[i].y0 && hy <= btns[i].y1) {
+                        if (hx >= btns[i].x0 - kHitPad && hx <= btns[i].x1 + kHitPad &&
+                            hy >= btns[i].y0 - kHitPad && hy <= btns[i].y1 + kHitPad) {
                             vis.hoveredBtn = i;
                             break;
                         }
@@ -261,18 +267,32 @@ struct HandGestures {
             }
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        if (vis.hoveredBtn >= 0) {
+            vis.lastHoveredBtn = vis.hoveredBtn;
+            vis.lastHoverTime = now;
+        }
+
         bool isPinch = validAim && ((aim.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0);
         if (!isPinch && vis.jointValid[5] && vis.jointValid[10]) {
             const float dx = vis.joints[5].x - vis.joints[10].x;
             const float dy = vis.joints[5].y - vis.joints[10].y;
             const float dz = vis.joints[5].z - vis.joints[10].z;
-            if (dx * dx + dy * dy + dz * dz < 0.022f * 0.022f) isPinch = true;
+            if (dx * dx + dy * dy + dz * dz < 0.024f * 0.024f) isPinch = true;
         }
         vis.pinching = isPinch;
 
-        // Trigger ONLY on rising pinch edge while pointing at a button!
-        if (vis.pinching && !vis.prevPinching && vis.hoveredBtn >= 0) {
-            triggerButton(env, vis.hoveredBtn);
+        // Trigger on rising pinch edge. Allow 220ms hover-sticky grace so natural hand
+        // drift during the pinch motion never drops a button click!
+        if (vis.pinching && !vis.prevPinching) {
+            int targetBtn = vis.hoveredBtn;
+            if (targetBtn < 0 && vis.lastHoveredBtn >= 0 &&
+                std::chrono::duration<float>(now - vis.lastHoverTime).count() < 0.22f) {
+                targetBtn = vis.lastHoveredBtn;
+            }
+            if (targetBtn >= 0) {
+                triggerButton(env, targetBtn);
+            }
         }
         vis.prevPinching = vis.pinching;
     }
@@ -414,8 +434,11 @@ struct HandGestures {
         computeButtons(screenDist, screenWidth, btns);
 
         // 1. Render 9 clickable 3D control buttons (2 neat rows)
+        const auto now = std::chrono::steady_clock::now();
+        const bool flashActive = std::chrono::duration<float>(now - lastClickTime).count() < 0.16f;
         for (int i = 0; i < kNumButtons; ++i) {
             const bool hovered = (leftVis.hoveredBtn == i || rightVis.hoveredBtn == i);
+            const bool flashed = flashActive && (lastClickedBtn == i);
             float r = 0.16f, g = 0.20f, b = 0.28f;
             if (i == 0) { r = gIsPlaying.load() ? 0.85f : 0.16f; g = gIsPlaying.load() ? 0.55f : 0.72f; b = 0.22f; }
             else if (i == 3 || i == 4) { r = 0.14f; g = 0.42f; b = 0.48f; } // Screen Size -/+
@@ -427,6 +450,7 @@ struct HandGestures {
                 else { r = 0.56f; g = 0.28f; b = 0.88f; }                 // Purple = 4K
             }
             if (hovered) { r = std::min(1.0f, r + 0.28f); g = std::min(1.0f, g + 0.28f); b = std::min(1.0f, b + 0.28f); }
+            if (flashed) { r = 1.0f; g = 1.0f; b = 1.0f; }
             drawRect(mvp, btns[i].x0, btns[i].y0, btns[i].x1, btns[i].y1, btns[i].z, r, g, b, 0.95f);
             renderButtonIcon(mvp, i, btns[i]);
         }

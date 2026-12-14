@@ -70,7 +70,8 @@ class MainActivity : AppCompatActivity() {
                 val p = player ?: return@runOnUiThread
                 when (action) {
                     NativeXrBridge.GESTURE_PLAY_PAUSE -> {
-                        if (p.isPlaying) p.pause() else p.play()
+                        if (p.playWhenReady) p.pause() else p.play()
+                        NativeXrBridge.nativeSetPlayingState(p.playWhenReady)
                     }
                     NativeXrBridge.GESTURE_REWIND_10S -> {
                         p.seekTo((p.currentPosition - 10_000L).coerceAtLeast(0L))

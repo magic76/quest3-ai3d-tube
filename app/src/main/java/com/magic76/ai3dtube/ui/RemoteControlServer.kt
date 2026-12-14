@@ -94,6 +94,13 @@ class RemoteControlServer(
     private fun authorized(candidate: String?): Boolean =
         serverSocket != null && matches(token, candidate)
 
+    @Synchronized
+    private fun unpair(candidate: String?): Boolean {
+        if (!authorized(candidate)) return false
+        token = null
+        return true
+    }
+
     private fun matches(expected: String?, supplied: String?): Boolean =
         expected != null && supplied != null &&
             MessageDigest.isEqual(expected.toByteArray(), supplied.toByteArray())
@@ -247,6 +254,12 @@ class RemoteControlServer(
         if (!legacy && !authorized(headers["authorization"]?.removePrefix("Bearer ")
                 ?.takeIf { headers["authorization"]?.startsWith("Bearer ") == true })) {
             return error(401, "Pairing required")
+        }
+        if (path == "/unpair") {
+            if (method != "POST") return error(405, "POST required")
+            if (!unpair(headers["authorization"]?.removePrefix("Bearer ")))
+                return error(401, "Pairing required")
+            return Reply(200, """{"ok":true}""")
         }
         val query = parseQuery(target.substringAfter('?', ""))
         if (path == "/status" || path == "/search") {

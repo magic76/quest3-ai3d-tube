@@ -119,6 +119,7 @@ GLuint compileShader(GLenum type, const char* src) {
 }
 
 #include "video_pipeline.h"
+#include "hand_gestures.h"
 
 struct CinemaActions {
     XrActionSet set = XR_NULL_HANDLE;
@@ -286,7 +287,29 @@ void runOpenXrLoop() {
         xrInitializeLoaderKHR(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
     }
 
-    const char* exts[] = { XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME };
+    std::vector<const char*> exts = {
+        XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
+        XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME
+    };
+    bool hasHandExt = false;
+    {
+        uint32_t extCount = 0;
+        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr)) && extCount > 0) {
+            std::vector<XrExtensionProperties> props(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
+            if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, props.data()))) {
+                bool hasHT = false, hasAim = false;
+                for (const auto& ep : props) {
+                    if (std::strcmp(ep.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) hasHT = true;
+                    if (std::strcmp(ep.extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME) == 0) hasAim = true;
+                }
+                if (hasHT && hasAim) {
+                    exts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+                    exts.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+                    hasHandExt = true;
+                }
+            }
+        }
+    }
     XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
     androidInfo.applicationVM = gVm;
     androidInfo.applicationActivity = gActivity;
@@ -297,8 +320,8 @@ void runOpenXrLoop() {
     std::strcpy(instInfo.applicationInfo.engineName, "AI3DTubeXR");
     instInfo.applicationInfo.engineVersion = 1;
     instInfo.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    instInfo.enabledExtensionCount = 2;
-    instInfo.enabledExtensionNames = exts;
+    instInfo.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    instInfo.enabledExtensionNames = exts.data();
 
     XrInstance instance = XR_NULL_HANDLE;
     if (XR_FAILED(xrCreateInstance(&instInfo, &instance))) {
@@ -419,6 +442,8 @@ void runOpenXrLoop() {
     sampler.init(env);
     CinemaActions actions;
     actions.init(instance, session);
+    HandGestures hands;
+    hands.init(env, instance, session, hasHandExt);
     gVideoTexId.store(static_cast<int>(videoTex));
     bool depthReady = false;
     bool sessionRunning = false;
@@ -472,6 +497,7 @@ void runOpenXrLoop() {
         XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
         if (XR_FAILED(xrBeginFrame(session, &beginInfo))) continue;
         actions.tick(session, focused);
+        hands.tick(env, appSpace, frameState.predictedDisplayTime, focused);
         const bool newFrame = video.tick();
         sampler.tick(video, newFrame);
 
@@ -566,6 +592,7 @@ void runOpenXrLoop() {
     }
 
     gVideoTexId.store(0);
+    hands.close();
     sampler.close();
     video.close();
     for (auto sc : swapchains) xrDestroySwapchain(sc);

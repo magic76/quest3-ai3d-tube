@@ -65,12 +65,19 @@ class TfliteDepthEngine(
             if (preferGpu) {
                 try {
                     val compat = CompatibilityList()
-                    if (compat.isDelegateSupportedOnThisDevice) {
-                        gpuDelegate = GpuDelegate(compat.bestOptionsForThisDevice)
-                        openInterpreter(true)
+                    val gpuOpts = if (compat.isDelegateSupportedOnThisDevice) {
+                        compat.bestOptionsForThisDevice
+                    } else {
+                        Log.i(TAG, "CompatibilityList returned false; probing explicit FP16 GPU delegate")
+                        GpuDelegate.Options().apply {
+                            setPrecisionLossAllowed(true)
+                            setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+                        }
                     }
+                    gpuDelegate = GpuDelegate(gpuOpts)
+                    openInterpreter(true)
                 } catch (e: Exception) {
-                    Log.w(TAG, "GPU model initialization failed; trying CPU", e)
+                    Log.w(TAG, "GPU model initialization failed; falling back to CPU: ${e.message}")
                     releaseInterpreter()
                 }
             }
@@ -84,7 +91,7 @@ class TfliteDepthEngine(
 
     private fun openInterpreter(gpu: Boolean) {
         val opts = Interpreter.Options().apply {
-            numThreads = 4
+            numThreads = if (gpu) 4 else 2
             if (gpu) addDelegate(checkNotNull(gpuDelegate))
         }
         val loaded = Interpreter(checkNotNull(model), opts)

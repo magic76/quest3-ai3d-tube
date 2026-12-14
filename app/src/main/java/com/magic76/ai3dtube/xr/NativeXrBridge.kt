@@ -65,6 +65,27 @@ object NativeXrBridge {
         registration = callback?.let { Registration(it, epoch) }
     }
 
+    const val GESTURE_PLAY_PAUSE = 1
+
+    fun interface GestureCallback {
+        fun onGestureAction(action: Int)
+    }
+
+    @Volatile private var gestureCallback: GestureCallback? = null
+
+    fun setGestureCallback(callback: GestureCallback?) {
+        gestureCallback = callback
+    }
+
+    @Suppress("unused")
+    private fun onNativeGestureAction(action: Int) {
+        try {
+            gestureCallback?.onGestureAction(action)
+        } catch (e: Exception) {
+            Log.e("AI3DTubeXR", "Gesture callback failed", e)
+        }
+    }
+
     @Suppress("unused")
     private fun onNativeVideoFrame(rgba: ByteArray, timestampNs: Long, epoch: Long) {
         val target = registration ?: return

@@ -9,6 +9,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.magic76.ai3dtube.depth.VideoDepthPipeline
 import com.magic76.ai3dtube.source.VideoSourceRegistry
 import com.magic76.ai3dtube.source.YouTubeSearchService
@@ -53,6 +54,17 @@ class MainActivity : AppCompatActivity() {
         val xrStarted = NativeXrBridge.nativeStart(this)
         Log.i(TAG, "OpenXR started=$xrStarted")
 
+        NativeXrBridge.setGestureCallback { action ->
+            if (action == NativeXrBridge.GESTURE_PLAY_PAUSE) {
+                runOnUiThread {
+                    player?.let { p ->
+                        if (p.isPlaying) p.pause() else p.play()
+                        state = state.copy(isPlaying = p.isPlaying)
+                    }
+                }
+            }
+        }
+
         startDepthPipeline()
         setupExoPlayer()
         setupRemoteServer()
@@ -84,10 +96,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupExoPlayer() {
-        val exo = ExoPlayer.Builder(this).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            playWhenReady = true
+        val trackSelector = DefaultTrackSelector(this).apply {
+            setParameters(buildUponParameters().setMaxVideoSize(1920, 1080))
         }
+        val exo = ExoPlayer.Builder(this)
+            .setTrackSelector(trackSelector)
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = true
+            }
         player = exo
 
         scope.launch {
@@ -218,6 +236,7 @@ class MainActivity : AppCompatActivity() {
         // Strict teardown order required by Workstreams B & C:
         // 1. Stop remote server & unregister frame callback
         remoteServer?.stop()
+        NativeXrBridge.setGestureCallback(null)
         NativeXrBridge.setFrameCallback(null)
         // 2. Close depth pipeline worker cleanly before nativeStop
         depthPipeline?.close()

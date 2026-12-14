@@ -3,6 +3,7 @@ package com.magic76.ai3dtube.depth
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
@@ -36,6 +37,7 @@ class TfliteDepthEngine(
     assetPath: String = "models/midas_v21_small.tflite",
     override val inputWidth: Int = 256,
     override val inputHeight: Int = 256,
+    private val preferGpu: Boolean = false,
 ) : DepthEngine {
 
     private var interpreter: Interpreter? = null
@@ -47,35 +49,84 @@ class TfliteDepthEngine(
     private val intPixels = IntArray(inputWidth * inputHeight)
     private val depthBytes = ByteArray(inputWidth * inputHeight)
 
+    // Legacy MainActivity uses a migrating coroutine; CPU by default. GPU is opt-in
+    // for callers that construct, estimate and close on the same dedicated thread.
+    private val owner = Thread.currentThread()
+    private var model: ByteBuffer? = null
+    private var backend = "none"
+
     init {
         try {
-            val fd = context.assets.openFd(assetPath)
-            val modelBuf = FileInputStream(fd.fileDescriptor).channel.map(
-                FileChannel.MapMode.READ_ONLY,
-                fd.startOffset,
-                fd.declaredLength,
-            )
-            val opts = Interpreter.Options().apply {
-                numThreads = 4
-                val compat = CompatibilityList()
-                if (compat.isDelegateSupportedOnThisDevice) {
-                    gpuDelegate = GpuDelegate(compat.bestOptionsForThisDevice)
-                    addDelegate(gpuDelegate)
-                    Log.i(TAG, "LiteRT GPU Delegate enabled for depth model")
-                } else {
-                    Log.i(TAG, "Falling back to CPU threads for depth model")
+            model = context.assets.openFd(assetPath).use { fd ->
+                FileInputStream(fd.fileDescriptor).channel.use { channel ->
+                    channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
                 }
             }
-            interpreter = Interpreter(modelBuf, opts)
-            Log.i(TAG, "Loaded depth model: $assetPath")
+            if (preferGpu) {
+                try {
+                    val compat = CompatibilityList()
+                    if (compat.isDelegateSupportedOnThisDevice) {
+                        gpuDelegate = GpuDelegate(compat.bestOptionsForThisDevice)
+                        openInterpreter(true)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "GPU model initialization failed; trying CPU", e)
+                    releaseInterpreter()
+                }
+            }
+            if (interpreter == null) openInterpreter(false)
+            Log.i(TAG, "Loaded depth model: $assetPath backend=$backend")
         } catch (e: Exception) {
-            Log.w(TAG, "Depth model not bundled ($assetPath); using fallback gradient: ${e.message}")
+            releaseInterpreter()
+            Log.e(TAG, "Depth model unavailable ($assetPath)", e)
         }
     }
 
+    private fun openInterpreter(gpu: Boolean) {
+        val opts = Interpreter.Options().apply {
+            numThreads = 4
+            if (gpu) addDelegate(checkNotNull(gpuDelegate))
+        }
+        val loaded = Interpreter(checkNotNull(model), opts)
+        try {
+            loaded.allocateTensors()
+            val input = loaded.getInputTensor(0)
+            val output = loaded.getOutputTensor(0)
+            require(loaded.inputTensorCount == 1 && loaded.outputTensorCount == 1)
+            require(input.dataType() == DataType.FLOAT32 &&
+                input.shape().contentEquals(intArrayOf(1, inputHeight, inputWidth, 3)))
+            require(output.dataType() == DataType.FLOAT32 &&
+                output.shape().contentEquals(intArrayOf(1, inputHeight, inputWidth)))
+            interpreter = loaded
+            backend = if (gpu) "GPU" else "CPU"
+        } catch (e: Exception) {
+            loaded.close()
+            throw e
+        }
+    }
+
+    private fun releaseInterpreter() {
+        try { interpreter?.close() } finally {
+            interpreter = null
+            try { gpuDelegate?.close() } finally {
+                gpuDelegate = null
+                backend = "none"
+            }
+        }
+    }
+
+    private fun requireOwnerIfGpu() {
+        check(gpuDelegate == null || Thread.currentThread() === owner) {
+            "GPU depth engine must run on its construction thread"
+        }
+    }
+
+    @Synchronized
     override fun isModelLoaded(): Boolean = interpreter != null
 
+    @Synchronized
     override fun estimate(frame: Bitmap): DepthFrame {
+        requireOwnerIfGpu()
         val t0 = System.nanoTime()
         val interp = interpreter
         if (interp == null) {
@@ -96,7 +147,11 @@ class TfliteDepthEngine(
         } else {
             Bitmap.createScaledBitmap(frame, inputWidth, inputHeight, true)
         }
-        scaled.getPixels(intPixels, 0, inputWidth, 0, 0, inputWidth, inputHeight)
+        try {
+            scaled.getPixels(intPixels, 0, inputWidth, 0, 0, inputWidth, inputHeight)
+        } finally {
+            if (scaled !== frame) scaled.recycle()
+        }
 
         // Normalize RGB with MiDaS ImageNet mean/std
         inputBuffer.rewind()
@@ -109,8 +164,29 @@ class TfliteDepthEngine(
             inputBuffer.putFloat(b)
         }
 
+        inputBuffer.rewind()
         outputBuffer.rewind()
-        interp.run(inputBuffer, outputBuffer)
+        try {
+            interp.run(inputBuffer, outputBuffer)
+        } catch (e: Exception) {
+            if (gpuDelegate == null) {
+                releaseInterpreter()
+                Log.e(TAG, "CPU depth inference failed", e)
+                throw e
+            }
+            Log.w(TAG, "GPU inference failed; trying CPU", e)
+            releaseInterpreter()
+            try {
+                openInterpreter(false)
+                inputBuffer.rewind()
+                outputBuffer.rewind()
+                checkNotNull(interpreter).run(inputBuffer, outputBuffer)
+            } catch (cpuError: Exception) {
+                releaseInterpreter()
+                Log.e(TAG, "CPU fallback inference failed", cpuError)
+                throw cpuError
+            }
+        }
 
         outputBuffer.rewind()
         var minV = Float.POSITIVE_INFINITY
@@ -118,6 +194,7 @@ class TfliteDepthEngine(
         val total = inputWidth * inputHeight
         for (i in 0 until total) {
             val v = outputBuffer.getFloat(i * 4)
+            check(v.isFinite()) { "Non-finite model depth output" }
             if (v < minV) minV = v
             if (v > maxV) maxV = v
         }
@@ -127,15 +204,14 @@ class TfliteDepthEngine(
             depthBytes[i] = norm.toByte()
         }
 
-        if (scaled !== frame) scaled.recycle()
         return DepthFrame(inputWidth, inputHeight, depthBytes, (System.nanoTime() - t0) / 1e6f)
     }
 
+    @Synchronized
     override fun close() {
-        interpreter?.close()
-        interpreter = null
-        gpuDelegate?.close()
-        gpuDelegate = null
+        requireOwnerIfGpu()
+        releaseInterpreter()
+        model = null
     }
 
     companion object {

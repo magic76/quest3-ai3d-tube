@@ -3,8 +3,6 @@ package com.magic76.ai3dtube.xr
 import android.app.Activity
 import android.graphics.SurfaceTexture
 import android.util.Log
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** JNI bridge. EGL and SurfaceTexture operations belong to the native XR thread. */
 object NativeXrBridge {
@@ -34,7 +32,7 @@ object NativeXrBridge {
     external fun nativeSetCurvedScreen(enabled: Boolean)
     external fun nativeGetMode3d(): Boolean
     external fun nativeGetDepthStrength(): Float
-    private external fun nativeSetFrameSamplingEnabled(enabled: Boolean)
+    private external fun nativeSetFrameSamplingEnabled(enabled: Boolean): Long
 
     const val FRAME_WIDTH = 256
     const val FRAME_HEIGHT = 256
@@ -50,43 +48,32 @@ object NativeXrBridge {
         fun onFrame(rgba: ByteArray, timestampNs: Long)
     }
 
-    private class Registration(val callback: FrameCallback)
+    private class Registration(val callback: FrameCallback, val epoch: Long)
     @Volatile private var registration: Registration? = null
-    private val busy = AtomicBoolean(false)
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "AI3DTube-frame-consumer").apply { isDaemon = true }
-    }
 
     /**
-     * Optional. Callback runs serially on a background worker, never the EGL
-     * thread. Slow consumers drop frames. Unregister with null before stopping
-     * or closing B's engine; a callback already executing may finish afterwards.
-     * Coordinate engine cleanup with its worker; do not block the EGL thread.
+     * Optional: runs serially on a native background worker, never the EGL
+     * thread. Slow consumers drop frames, not XR submissions. Unregister with
+     * null before stopping; nativeStop joins the worker before returning.
+     * A callback already executing may finish after unregister. Do not call
+     * nativeStop from inside the callback, and coordinate engine cleanup.
      */
     @Synchronized
     fun setFrameCallback(callback: FrameCallback?) {
-        registration = callback?.let { Registration(it) }
-        nativeSetFrameSamplingEnabled(callback != null)
+        registration = null
+        val epoch = nativeSetFrameSamplingEnabled(callback != null)
+        registration = callback?.let { Registration(it, epoch) }
     }
 
-    // JNI entry point: just a bounded dispatch; never invoke user code here.
     @Suppress("unused")
-    private fun onNativeVideoFrame(rgba: ByteArray, timestampNs: Long) {
+    private fun onNativeVideoFrame(rgba: ByteArray, timestampNs: Long, epoch: Long) {
         val target = registration ?: return
-        if (!busy.compareAndSet(false, true)) return
+        if (target.epoch != epoch) return
         try {
-            executor.execute {
-                try {
-                    if (registration === target) target.callback.onFrame(rgba, timestampNs)
-                } catch (e: Exception) {
-                    Log.e("AI3DTubeXR", "Frame consumer failed", e)
-                } finally {
-                    busy.set(false)
-                }
-            }
-        } catch (e: RuntimeException) {
-            busy.set(false)
-            Log.e("AI3DTubeXR", "Frame dispatch failed", e)
+            target.callback.onFrame(rgba, timestampNs)
+        } catch (e: Exception) {
+            Log.e("AI3DTubeXR", "Frame consumer failed", e)
         }
     }
+
 }

@@ -542,14 +542,14 @@ void runOpenXrLoop() {
         closeSession();
     };
     for (uint32_t i = 0; i < viewCount; ++i) {
-        // Supersample Quest 3 eye swapchain (~1.25x, capped at 2560) for crisp 2K/4K cinema detail
+        // Supersample Quest 3 eye swapchain (~1.10x, capped at 2304) for crisp detail inside 90Hz 11.1ms GPU budget
         const uint32_t targetW = std::min<uint32_t>(
-            std::min<uint32_t>(viewConfigs[i].maxImageRectWidth, 2560u),
-            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectWidth * 1.25f)
+            std::min<uint32_t>(viewConfigs[i].maxImageRectWidth, 2304u),
+            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectWidth * 1.10f)
         );
         const uint32_t targetH = std::min<uint32_t>(
-            std::min<uint32_t>(viewConfigs[i].maxImageRectHeight, 2560u),
-            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectHeight * 1.25f)
+            std::min<uint32_t>(viewConfigs[i].maxImageRectHeight, 2304u),
+            static_cast<uint32_t>(viewConfigs[i].recommendedImageRectHeight * 1.10f)
         );
         viewConfigs[i].recommendedImageRectWidth = targetW;
         viewConfigs[i].recommendedImageRectHeight = targetH;

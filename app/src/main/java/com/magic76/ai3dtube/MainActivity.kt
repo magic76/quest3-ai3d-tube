@@ -7,8 +7,8 @@ import android.util.Log
 import android.view.Surface
 import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.magic76.ai3dtube.depth.VideoDepthPipeline
 import com.magic76.ai3dtube.source.VideoSourceRegistry
+import com.magic76.ai3dtube.source.YouTubeChunkedDataSourceFactory
 import com.magic76.ai3dtube.source.YouTubeSearchResult
 import com.magic76.ai3dtube.source.YouTubeSearchService
 import com.magic76.ai3dtube.ui.ControlState
@@ -361,7 +362,7 @@ class MainActivity : AppCompatActivity() {
             setParameters(buildUponParameters().setMaxVideoSize(3840, 2160))
         }
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+            .setBufferDurationsMs(10_000, 35_000, 1_000, 1_500)
             .build()
         val exo = ExoPlayer.Builder(this)
             .setTrackSelector(trackSelector)
@@ -374,6 +375,16 @@ class MainActivity : AppCompatActivity() {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         state = state.copy(isPlaying = isPlaying)
                         NativeXrBridge.nativeSetPlayingState(isPlaying)
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        Log.e(TAG, "ExoPlayer error (${error.errorCodeName}): ${error.message}")
+                        // Auto-fallback to 1080p if 4K/2K stream failed
+                        if (qualityTier > 0) {
+                            qualityTier = 0
+                            NativeXrBridge.nativeSetQualityTier(0)
+                            val pos = currentPosition.coerceAtLeast(0L)
+                            playUrl(state.currentUrl, pos)
+                        }
                     }
                 })
             }
@@ -496,13 +507,13 @@ class MainActivity : AppCompatActivity() {
                 depthPipeline?.resetTemporal()
                 player?.apply {
                     val audioUrl = resolved.audioStreamUrl
+                    val factory = DefaultMediaSourceFactory(YouTubeChunkedDataSourceFactory())
                     if (!audioUrl.isNullOrBlank()) {
-                        val factory = DefaultMediaSourceFactory(DefaultHttpDataSource.Factory())
                         val videoSrc = factory.createMediaSource(MediaItem.fromUri(resolved.streamUrl))
                         val audioSrc = factory.createMediaSource(MediaItem.fromUri(audioUrl))
                         setMediaSource(MergingMediaSource(videoSrc, audioSrc))
                     } else {
-                        setMediaItem(MediaItem.fromUri(resolved.streamUrl))
+                        setMediaSource(factory.createMediaSource(MediaItem.fromUri(resolved.streamUrl)))
                     }
                     prepare()
                     if (seekMs > 0L) seekTo(seekMs)
